@@ -85,3 +85,55 @@ describe('isSummitVenue locality gate', async () => {
     assert.equal(classifySummitVenue({ city: { name: 'Canton' } }), 'out')
   })
 })
+
+// ── TBA-time handling (resolveTmTimes, 2026-11-22) ─────────────────────────
+// TM sends a filler dateTime even when timeTBA / noSpecificTime is set or
+// localTime is absent; those rows must land at noon ET, flagged inferred.
+
+describe('resolveTmTimes', async () => {
+  const { resolveTmTimes } = await import('../fetch-ticketmaster.js')
+  const NOON_JAN = '2027-01-30T17:00:00.000Z'
+  const filler = { localDate: '2027-01-30', dateTime: '2027-01-30T05:00:00Z' }
+
+  it('passes a real dateTime + localTime through untouched', () => {
+    const r = resolveTmTimes({ start: { localDate: '2027-01-30', localTime: '19:30:00', dateTime: '2027-01-31T00:30:00Z' } })
+    assert.deepEqual(r, { start_at: '2027-01-31T00:30:00Z', end_at: null, time_inferred: false })
+  })
+  it('timeTBA ignores the filler dateTime → noon ET, inferred', () => {
+    const r = resolveTmTimes({ start: { ...filler, localTime: '00:00:00', timeTBA: true } })
+    assert.equal(new Date(r.start_at).toISOString(), NOON_JAN)
+    assert.equal(r.time_inferred, true)
+  })
+  it('noSpecificTime → noon ET, inferred', () => {
+    const r = resolveTmTimes({ start: { ...filler, localTime: '00:00:00', noSpecificTime: true } })
+    assert.equal(new Date(r.start_at).toISOString(), NOON_JAN)
+    assert.equal(r.time_inferred, true)
+  })
+  it('missing localTime → noon ET, inferred', () => {
+    const r = resolveTmTimes({ start: { ...filler } })
+    assert.equal(new Date(r.start_at).toISOString(), NOON_JAN)
+    assert.equal(r.time_inferred, true)
+  })
+  it('noon ET in July is 16:00Z (EDT)', () => {
+    const r = resolveTmTimes({ start: { localDate: '2027-07-15', timeTBA: true } })
+    assert.equal(new Date(r.start_at).toISOString(), '2027-07-15T16:00:00.000Z')
+  })
+  it('localTime without dateTime is converted from Eastern', () => {
+    const r = resolveTmTimes({ start: { localDate: '2027-07-15', localTime: '19:00:00' } })
+    assert.equal(new Date(r.start_at).toISOString(), '2027-07-15T23:00:00.000Z')
+    assert.equal(r.time_inferred, false)
+  })
+  it('dateTBA → null start (row skipped)', () => {
+    assert.equal(resolveTmTimes({ start: { ...filler, dateTBA: true } }).start_at, null)
+  })
+  it('missing dates → null start', () => {
+    assert.equal(resolveTmTimes(undefined).start_at, null)
+    assert.equal(resolveTmTimes({}).start_at, null)
+    assert.equal(resolveTmTimes({ start: {} }).start_at, null)
+  })
+  it('end_at is always null', () => {
+    for (const d of [undefined, { start: filler }, { start: { ...filler, localTime: '19:00:00' } }]) {
+      assert.equal(resolveTmTimes(d).end_at, null)
+    }
+  })
+})

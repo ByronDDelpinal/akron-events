@@ -16,7 +16,7 @@
 import { pathToFileURL } from 'node:url'
 import 'dotenv/config'
 import { supabaseAdmin } from './lib/supabase-admin.js'
-import { logUpsertResult, enrichWithImageDimensions, upsertEventSafe, linkEventVenue, linkEventOrganization } from './lib/normalize.js'
+import { logUpsertResult, enrichWithImageDimensions, upsertEventSafe, linkEventVenue, linkEventOrganization, easternToIso } from './lib/normalize.js'
 import { preloadSummitCountyBoundary, classifySummitLocation } from './lib/summit-county.js'
 
 // Checked in main(), not at import time — importing this module for tests
@@ -300,6 +300,34 @@ export function isSummitVenue(tmVenue) {
   return classifySummitVenue(tmVenue) === 'in'
 }
 
+/**
+ * Resolve start/end times from a TM `dates` object.
+ *
+ * TM sends a filler `dateTime` (often local midnight or a placeholder hour)
+ * even when the show time is unannounced, flagged by `start.timeTBA`,
+ * `start.noSpecificTime`, or a missing `start.localTime`. Trusting that
+ * dateTime published invented times as if confirmed. Instead:
+ *   - dateTBA, or no localDate and no dateTime → start_at null (row skipped)
+ *   - time unknown → noon Eastern on localDate, time_inferred: true
+ *     (upsertEventSafe then adds the disclosure note + needs_review)
+ *   - otherwise → TM's dateTime verbatim (or localDate+localTime in ET)
+ * end_at is always null — TM rarely provides end times.
+ */
+export function resolveTmTimes(dates) {
+  const start = dates?.start ?? {}
+  const none = { start_at: null, end_at: null, time_inferred: false }
+  if (start.dateTBA === true || (!start.localDate && !start.dateTime)) return none
+
+  const timeUnknown = start.timeTBA === true || start.noSpecificTime === true || !start.localTime
+  if (timeUnknown) {
+    const start_at = easternToIso(start.localDate, '12:00:00')
+    return start_at ? { start_at, end_at: null, time_inferred: true } : none
+  }
+  // Real localTime but no UTC dateTime: build it from the Eastern wall clock.
+  const start_at = start.dateTime ?? easternToIso(start.localDate, start.localTime)
+  return { start_at: start_at ?? null, end_at: null, time_inferred: false }
+}
+
 async function processEvents(rawEvents) {
   let inserted = 0
   let skipped  = 0
@@ -343,8 +371,9 @@ async function processEvents(rawEvents) {
         // Repair only the letter???letter shape so real question marks survive.
         title:           fixTmMojibake(ev.name),
         description:     fixTmMojibake(normalizeTmDescription(ev.info ?? ev.pleaseNote ?? null)),
-        start_at:        ev.dates?.start?.dateTime ?? null,
-        end_at:          null,   // TM rarely provides end times
+        // start_at / end_at / time_inferred — never trust TM's filler dateTime
+        // when the show time is TBA (see resolveTmTimes).
+        ...resolveTmTimes(ev.dates),
         category,
         is_family:       parseIsFamily(ev.classifications),
         tags,
