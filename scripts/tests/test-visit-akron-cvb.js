@@ -25,11 +25,16 @@ import {
   easternLocalToUtcIso,
   isEDT,
   isFirstPartyOwnedTitle,
+  isResalePartnerListing,
+  buildCvbRow,
   fetchAllEvents,
   nextPageSize,
   PAGE_SIZE,
   MIN_PAGE_SIZE,
 } from '../scrape-visit-akron-cvb.js'
+import { upsertEventSafe } from '../lib/normalize.js'
+import { __setClientForTests } from '../lib/supabase-admin.js'
+import { TIME_NOTE } from '../lib/inferred-time.js'
 
 describe('isFirstPartyOwnedTitle', () => {
   it('cedes Akron Pride events to the first-party akron_pride scraper', () => {
@@ -146,6 +151,205 @@ describe('buildStartEnd — general behavior', () => {
     })
     assert.equal(start_at, '2026-06-19T14:00:00.000Z') // Jun 19 10:00 EDT
     assert.equal(end_at,   '2026-06-22T02:00:00.000Z') // Jun 21 22:00 EDT
+  })
+})
+
+describe('isResalePartnerListing', () => {
+  it('matches the resale-partner hosts, with or without www.', () => {
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://seatgig.com/e/123' }), true)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://www.findtick.com/e/9' }), true)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://WWW.SeatGig.com/e/1' }), true)
+  })
+  it('matches true subdomains of a partner host', () => {
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://tickets.seatgig.com/e/5' }), true)
+  })
+  it('matches utm_source=CitiesEvent on any host, case-insensitively', () => {
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://tix.example/x?utm_source=CitiesEvent' }), true)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://tix.example/x?utm_source=citiesevent' }), true)
+  })
+  it('rejects first-party, lookalike, missing and malformed URLs', () => {
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://www.akroncivic.com/events/x' }), false)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://seatgig.com.evil.example/x' }), false)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://notseatgig.com/x' }), false)
+    assert.equal(isResalePartnerListing({ linkUrl: 'https://tix.example/x?utm_source=other' }), false)
+    assert.equal(isResalePartnerListing({}), false)
+    assert.equal(isResalePartnerListing({ linkUrl: '' }), false)
+    assert.equal(isResalePartnerListing({ linkUrl: 'not a url' }), false)
+    assert.equal(isResalePartnerListing(null), false)
+  })
+})
+
+describe('buildStartEnd — resale partner listings', () => {
+  // Jun 20 (EDT) occurrence in the feed's end-of-day ET shape.
+  const DATE = '2026-06-21T03:59:59.000Z'
+  const NINE_AM_ET      = '2026-06-20T13:00:00.000Z'
+  const THREE_THIRTY_ET = '2026-06-20T19:30:00.000Z'
+
+  it('treats a seatgig + utm_source=citiesevent 15:30 as a placeholder', () => {
+    const r = buildStartEnd({
+      date: DATE, startTime: '15:30:00', endTime: '18:00:00',
+      linkUrl: 'https://seatgig.com/event/42?utm_source=citiesevent',
+    })
+    assert.equal(r.timeSynthesized, true)
+    assert.equal(r.start_at, NINE_AM_ET)
+    assert.equal(r.end_at, null)
+  })
+
+  it('flags a findtick host with no utm params', () => {
+    const r = buildStartEnd({ date: DATE, startTime: '15:30:00', linkUrl: 'https://findtick.com/e/7' })
+    assert.equal(r.timeSynthesized, true)
+    assert.equal(r.start_at, NINE_AM_ET)
+  })
+
+  it('flags an unknown host tagged utm_source=CitiesEvent', () => {
+    const r = buildStartEnd({
+      date: DATE, startTime: '15:30:00',
+      linkUrl: 'https://tickets.example.net/e?utm_source=CitiesEvent',
+    })
+    assert.equal(r.timeSynthesized, true)
+    assert.equal(r.start_at, NINE_AM_ET)
+  })
+
+  it('keeps a genuine first-party 15:30 (gate is provenance, not clock value)', () => {
+    for (const extra of [{ linkUrl: 'https://www.akroncivic.com/events/show' }, {}]) {
+      const r = buildStartEnd({ date: DATE, startTime: '15:30:00', ...extra })
+      assert.equal(r.timeSynthesized, false)
+      assert.equal(r.start_at, THREE_THIRTY_ET)
+    }
+  })
+
+  it('does not throw on a malformed linkUrl and keeps the parsed time', () => {
+    let r
+    assert.doesNotThrow(() => {
+      r = buildStartEnd({ date: DATE, startTime: '15:30:00', linkUrl: 'not a url' })
+    })
+    assert.equal(r.timeSynthesized, false)
+    assert.equal(r.start_at, THREE_THIRTY_ET)
+  })
+
+  it('does not treat a lookalike host as a partner', () => {
+    const r = buildStartEnd({
+      date: DATE, startTime: '15:30:00', linkUrl: 'https://seatgig.com.evil.example/x',
+    })
+    assert.equal(r.timeSynthesized, false)
+    assert.equal(r.start_at, THREE_THIRTY_ET)
+  })
+})
+
+describe('buildStartEnd — multi-day resale partner listings', () => {
+  it('keeps an end-of-day ET end_at on the endDate day', () => {
+    const r = buildStartEnd({
+      date:      '2026-06-20T03:59:59.000Z', // occurrence: Jun 19
+      endDate:   '2026-06-22T03:59:59.000Z', // last day:   Jun 21
+      startTime: '15:30:00',
+      endTime:   '15:30:00',
+      linkUrl:   'https://seatgig.com/e/1',
+    })
+    assert.equal(r.timeSynthesized, true)
+    assert.equal(r.start_at, '2026-06-19T13:00:00.000Z') // Jun 19 09:00 EDT
+    assert.equal(r.end_at,   '2026-06-22T03:59:59.000Z') // Jun 21 23:59:59 EDT
+  })
+
+  it('leaves end_at null when endDate is the same ET day', () => {
+    const r = buildStartEnd({
+      date: '2026-06-21T03:59:59.000Z', endDate: '2026-06-21T03:59:59.000Z',
+      startTime: '15:30:00', linkUrl: 'https://seatgig.com/e/1',
+    })
+    assert.equal(r.end_at, null)
+  })
+})
+
+// Minimal chainable supabase mock, trimmed from scripts/tests/test-normalize.js:
+// `existing` is what the (source, source_id) lookup returns (manual_overrides
+// lives on it); every other read resolves empty. Captures the upsert payload.
+function makeSupabaseMock(existing = null) {
+  const calls = { upsertRow: null }
+  function resolve(st) {
+    if (st.op === 'upsert') return { data: { id: 'new-ev-id' }, error: null }
+    if (st.table === 'events' && st.cols === 'id, manual_overrides, title, start_at') {
+      return { data: existing, error: null }
+    }
+    return { data: null, error: null }
+  }
+  function builder(table) {
+    const st = { table, cols: null, op: 'select' }
+    const chain = {
+      select(cols) { st.cols = cols; return chain },
+      eq()  { return chain },
+      neq() { return chain },
+      insert() { return Promise.resolve({ error: null }) },
+      delete() { st.op = 'delete'; return chain },
+      upsert(row) { calls.upsertRow = row; st.op = 'upsert'; return chain },
+      maybeSingle() { return Promise.resolve(resolve(st)) },
+      single()      { return Promise.resolve(resolve(st)) },
+      then(onF, onR) { return Promise.resolve({ error: null }).then(onF, onR) },
+    }
+    return chain
+  }
+  return { client: { from: builder }, calls }
+}
+
+describe('buildCvbRow + upsertEventSafe — invented-time disclosure', () => {
+  // A future occurrence so the row is always a live upcoming event.
+  const future = new Date(Date.now() + 14 * 86_400_000).toISOString()
+  const PARTNER_DOC = {
+    recid: '9001', date: future, startTime: '15:30:00',
+    // Unambiguous music text so normalize's low-confidence 'other' auto-flag
+    // stays out of the way and needs_review isolates the time_inferred path.
+    title: 'Touring Rock Concert',
+    description: '<p>A live rock concert with a touring band.</p>',
+    linkUrl: 'https://seatgig.com/e/9001?utm_source=citiesevent',
+  }
+  const partnerRow = (geo = 'in') => buildCvbRow(PARTNER_DOC, {
+    ...buildStartEnd(PARTNER_DOC), title: 'Touring Rock Concert', geo, sourceId: '9001',
+  })
+
+  it('marks a partner row time_inferred and leaves note/needs_review to normalize', () => {
+    const row = partnerRow()
+    assert.equal(row.time_inferred, true)
+    assert.equal(row.needs_review, undefined)
+    assert.equal(row.description.includes(TIME_NOTE), false)
+    assert.equal(row.featured, false)
+  })
+
+  it('keeps the geo-unknown review flag independent of the time', () => {
+    assert.equal(partnerRow('unknown').needs_review, true)
+  })
+
+  it('leaves a first-party row with a real time un-inferred', () => {
+    const doc = { ...PARTNER_DOC, linkUrl: 'https://www.akroncivic.com/events/x' }
+    const row = buildCvbRow(doc, { ...buildStartEnd(doc), title: 'Touring Rock Concert', geo: 'in', sourceId: '9001' })
+    assert.equal(row.time_inferred, undefined)
+  })
+
+  it('normalize flags needs_review and appends the note when start_at is not locked', async () => {
+    const { client, calls } = makeSupabaseMock({ id: 'ev-1', manual_overrides: null, title: 'Touring Show', start_at: future })
+    __setClientForTests(client)
+    try {
+      const res = await upsertEventSafe(partnerRow())
+      assert.equal(res.error, null)
+      assert.equal(calls.upsertRow.needs_review, true)
+      assert.ok(calls.upsertRow.description.includes(TIME_NOTE))
+      assert.equal('time_inferred' in calls.upsertRow, false)
+    } finally {
+      __setClientForTests(null)
+    }
+  })
+
+  it('normalize adds neither when a human locked start_at via manual_overrides', async () => {
+    const { client, calls } = makeSupabaseMock({
+      id: 'ev-1', title: 'Touring Show', start_at: future,
+      manual_overrides: { start_at: { at: '2026-11-01T00:00:00Z', by: 'admin', reason: 'confirmed with venue' } },
+    })
+    __setClientForTests(client)
+    try {
+      const res = await upsertEventSafe(partnerRow())
+      assert.equal(res.error, null)
+      assert.notEqual(calls.upsertRow.needs_review, true)
+      assert.equal(calls.upsertRow.description.includes(TIME_NOTE), false)
+    } finally {
+      __setClientForTests(null)
+    }
   })
 })
 

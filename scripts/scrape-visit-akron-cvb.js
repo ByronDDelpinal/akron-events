@@ -57,7 +57,6 @@ import { preloadSummitCountyBoundary, classifySummitLocation } from './lib/summi
 // consumers of the same product decision. The CVB feed is not an ICS feed, but
 // the note string is what the digest matches on, so it is shared rather than
 // re-declared.
-import { withDateOnlyTimeNote } from './lib/ics.js'
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -345,11 +344,40 @@ function etCalendarDate(iso) {
 // retained as-is so already-stored CVB rows see no start_at churn.
 //
 // The default must never be silent, so buildStartEnd reports whether the time
-// was invented; when it was, processEvents appends the shared disclosure
-// sentence to the description (withDateOnlyTimeNote) and flags the row
-// needs_review — the review queue is the only audit trail we have for an
+// was invented; when it was, buildCvbRow marks the row `time_inferred` and
+// upsertEventSafe (scripts/lib/normalize.js) appends the shared disclosure
+// sentence and flags needs_review — unless a human has locked start_at via
+// manual_overrides. The review queue is the only audit trail we have for an
 // invented time. Do not "fix" this back to midnight.
 const DATE_ONLY_DEFAULT_TIME = '09:00:00'
+
+/** End-of-day ET wall time for a date with no trustworthy end clock. */
+const ALL_DAY_END_TIME = '23:59:59'
+
+// RESALE-PARTNER-PLACEHOLDER-TIME
+// Resale-partner syndications (SeatGig / FindTick, and anything tagged
+// utm_source=CitiesEvent) reach this feed with a uniform 15:30 startTime that
+// is a placeholder, not the real show time. Treat their times as absent so
+// they take the SANCTIONED-DEFAULT-TIME path above (disclosed + needs_review).
+// Gate on provenance (doc.linkUrl), never on the clock value: a first-party
+// event that genuinely starts at 15:30 must keep its time.
+const RESALE_PARTNER_HOSTS = ['seatgig.com', 'findtick.com']
+
+export function isResalePartnerListing(doc) {
+  if (!doc?.linkUrl) return false
+  let url
+  try {
+    url = new URL(doc.linkUrl)
+  } catch {
+    return false
+  }
+  if (url.searchParams.get('utm_source')?.toLowerCase() === 'citiesevent') return true
+  // The host itself or a true subdomain (tickets.seatgig.com). Suffix-anchored
+  // on a dot, so lookalikes such as seatgig.com.evil.example and
+  // notseatgig.com are not treated as partners.
+  const host = url.hostname.toLowerCase()
+  return RESALE_PARTNER_HOSTS.some((h) => host === h || host.endsWith('.' + h))
+}
 
 function buildStartEnd(doc) {
   const occurrenceIso = doc.date || doc.nextDate || doc.startDate
@@ -358,14 +386,26 @@ function buildStartEnd(doc) {
 
   // timeSynthesized gates on parse ABSENCE, never on the output value: a doc
   // whose startTime is genuinely 09:00:00 must not be disclosed as invented.
-  const parsedStart = /^\d{2}:\d{2}:\d{2}$/.test(doc.startTime || '') ? doc.startTime : null
+  // Resale-partner times are placeholders (RESALE-PARTNER-PLACEHOLDER-TIME).
+  const partner = isResalePartnerListing(doc)
+  const parsedStart = partner ? null
+    : /^\d{2}:\d{2}:\d{2}$/.test(doc.startTime || '') ? doc.startTime : null
   const startTime = parsedStart ?? DATE_ONLY_DEFAULT_TIME
-  const endTime   = /^\d{2}:\d{2}:\d{2}$/.test(doc.endTime   || '') ? doc.endTime   : null
+  const endTime   = partner ? null
+    : /^\d{2}:\d{2}:\d{2}$/.test(doc.endTime   || '') ? doc.endTime   : null
 
   const start_at = easternLocalToUtcIso(`${datePart} ${startTime}`)
-  const end_at   = endTime
+  let end_at = endTime
     ? easternLocalToUtcIso(`${useEndDatePart(doc, datePart)} ${endTime}`)
     : null
+  // A multi-day partner listing has no trustworthy endTime, but its endDate is
+  // still real: keep it visible through the end of that ET day (23:59:59, the
+  // all-day end convention in scripts/lib/tribe-events.js) rather than letting
+  // the start_at + 24h grace in processEvents drop it after day one.
+  if (partner) {
+    const endDay = etCalendarDate(doc.endDate)
+    if (endDay && endDay !== datePart) end_at = easternLocalToUtcIso(`${endDay} ${ALL_DAY_END_TIME}`)
+  }
   return { start_at, end_at, timeSynthesized: parsedStart == null }
 }
 
@@ -563,6 +603,57 @@ export function isFirstPartyOwnedTitle(title) {
 
 // ── Process ────────────────────────────────────────────────────────────────
 
+/**
+ * Build the events row for one CVB doc. Pure (no I/O); exported so tests can
+ * feed the exact row shape through upsertEventSafe.
+ */
+export function buildCvbRow(doc, { title, start_at, end_at, timeSynthesized, geo, sourceId }) {
+  const { price_min, price_max } = parseAdmission(doc.admission)
+  const description = doc.description ? htmlToText(doc.description) : null
+
+  // CVB detail page lives at /event/{slug}/{recid}/. The slug is a
+  // lowercased, hyphenated form of the title — but the server
+  // redirects on any slug as long as the recid is correct, so the
+  // exact slug only matters for prettier URLs in the address bar.
+  const titleSlug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  const detailUrl = `${BASE_URL}/event/${titleSlug || 'event'}/${sourceId}/`
+
+  return {
+    title,
+    description,
+    start_at,
+    end_at,
+    category:        pickCategory(doc),
+    is_family:       pickIsFamily(doc),
+    tags:            buildTags(doc),
+    price_min,
+    price_max,
+    age_restriction: 'not_specified',
+    image_url:       bestImage(doc.media_raw),
+    // Direct ticketing/registration link advertised by the source.
+    // Many CVB listings omit this; the source_url fallback below
+    // guarantees the event page always has at least one outbound
+    // CTA so users can finish the action they came for.
+    ticket_url:      doc.linkUrl || null,
+    source_url:      detailUrl,
+    source:          SOURCE_KEY,
+    source_id:       sourceId,
+    // Regional aggregator with patchy geo data: unknown locality goes to
+    // the review queue rather than publishing OR silently vanishing.
+    status:          geo === 'unknown' ? 'pending_review' : 'published',
+    ...(geo === 'unknown' ? { needs_review: true } : {}),
+    // Invented 9am (SANCTIONED-DEFAULT-TIME; resale-partner listings reach
+    // it via isResalePartnerListing). upsertEventSafe turns this transient
+    // key into the disclosure note + needs_review AFTER the manual_overrides
+    // strip, so a human-locked start_at is never re-flagged or re-noted.
+    time_inferred:   timeSynthesized || undefined,
+    featured:        false,
+  }
+}
+
 async function processEvents(docs) {
   let inserted = 0, updated = 0, skipped = 0, organizerLinked = 0
 
@@ -603,53 +694,10 @@ async function processEvents(docs) {
         continue
       }
 
-      const { price_min, price_max } = parseAdmission(doc.admission)
-      const description = doc.description ? htmlToText(doc.description) : null
-      // No parseable startTime, so 9am was invented (SANCTIONED-DEFAULT-TIME
-      // block above buildStartEnd) — say so in the stored description. Safe
-      // for category inference: pickCategory reads doc.description directly,
-      // so the note can never contaminate it.
-      const storedDescription = timeSynthesized ? withDateOnlyTimeNote(description) : description
-
       const sourceId = doc.recid ? String(doc.recid) : (doc._id ? String(doc._id) : null)
       if (!sourceId) { skipped++; continue }
 
-      // CVB detail page lives at /event/{slug}/{recid}/. The slug is a
-      // lowercased, hyphenated form of the title — but the server
-      // redirects on any slug as long as the recid is correct, so the
-      // exact slug only matters for prettier URLs in the address bar.
-      const titleSlug = title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-      const detailUrl = `${BASE_URL}/event/${titleSlug || 'event'}/${sourceId}/`
-
-      const row = {
-        title,
-        description:     storedDescription,
-        start_at,
-        end_at,
-        category:        pickCategory(doc),
-        is_family:       pickIsFamily(doc),
-        tags:            buildTags(doc),
-        price_min,
-        price_max,
-        age_restriction: 'not_specified',
-        image_url:       bestImage(doc.media_raw),
-        // Direct ticketing/registration link advertised by the source.
-        // Many CVB listings omit this; the source_url fallback below
-        // guarantees the event page always has at least one outbound
-        // CTA so users can finish the action they came for.
-        ticket_url:      doc.linkUrl || null,
-        source_url:      detailUrl,
-        source:          SOURCE_KEY,
-        source_id:       sourceId,
-        // Regional aggregator with patchy geo data: unknown locality goes to
-        // the review queue rather than publishing OR silently vanishing.
-        status:          geo === 'unknown' ? 'pending_review' : 'published',
-        ...(geo === 'unknown' || timeSynthesized ? { needs_review: true } : {}),
-        featured:        false,
-      }
+      const row = buildCvbRow(doc, { title, start_at, end_at, timeSynthesized, geo, sourceId })
 
       const venueId    = await ensureEventVenue(doc)
       const enrichedRow = await enrichWithImageDimensions(row)
