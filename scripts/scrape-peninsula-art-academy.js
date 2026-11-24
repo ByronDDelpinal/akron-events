@@ -56,7 +56,7 @@
 
 import { pathToFileURL } from 'node:url'
 import 'dotenv/config'
-import { runIcsScraper, fetchIcsFeed, parseIcs, parseRrule } from './lib/ics.js'
+import { runIcsScraper, fetchIcsFeed, parseIcs, parseRrule, isDateOnlyIcsEvent } from './lib/ics.js'
 import { classifySummitLocation } from './lib/summit-county.js'
 
 export const SOURCE_KEY = 'peninsula_art_academy'
@@ -72,6 +72,14 @@ const RECURRENCE_WINDOW_DAYS = 180
 // than this is treated as a dead legacy series, not a live standing class.
 const STALE_AFTER_DAYS = 365
 const DAY_MS = 86_400_000
+// Feed-wide closure notices ("CLOSED", "PAA CLOSED", "Closed for Thanksgiving",
+// "Studio Closed (Weather)") are all-day placeholders, not events. Matches the
+// TITLE ONLY: a description like "parking lot closed" must never drop a real
+// class. The (?![-\w]) / (?<![-\w]) guards keep "Closed-toe", "Enclosed",
+// "Closing". includeEvent also requires an all-day DTSTART, so a timed class
+// such as "Closed Captioned Film Night" is never dropped.
+const CLOSURE_TITLE_RE =
+  /^\s*(?:paa\s+)?closed(?![-\w])|(?<![-\w])closed\s*(?:\([^)]*\))?\s*[!.]?\s*$/i
 
 // ── Category mapping ────────────────────────────────────────────────────────
 
@@ -197,9 +205,9 @@ function baseUid(uid) {
 
 /**
  * Per-occurrence filter: drop phantom occurrences of stale masters, private
- * (non-public) classes, internal admin/volunteer meetups, and any off-site
- * event whose city classifies as outside Summit County. Exported (curried)
- * for tests.
+ * (non-public) classes, internal admin/volunteer meetups, all-day closure
+ * notices, and any off-site event whose city classifies as outside Summit
+ * County. Exported (curried) for tests.
  */
 export function makeIncludeEvent(staleUids = new Set()) {
   return function includeEvent(ev) {
@@ -210,6 +218,8 @@ export function makeIncludeEvent(staleUids = new Set()) {
     // Private lessons / internal coordination are not public events.
     if (/\bprivate\b/i.test(title)) return false
     if (/\b(staff|board|members?)\b.*\bmeet|meet-?up\b|\bmeeting\b/i.test(title)) return false
+    // All-day closure notices (title only — never DESCRIPTION; timed kept).
+    if (CLOSURE_TITLE_RE.test(title) && isDateOnlyIcsEvent(ev)) return false
 
     // Off-site Summit gate: only meaningful when LOCATION names a real address.
     const parsed = parsePeninsulaLocation(ev?.LOCATION)

@@ -148,6 +148,38 @@ describe('makeIncludeEvent', () => {
     assert.equal(include({ UID: 'm@g', SUMMARY: 'Staff Meeting' }), false)
   })
 
+  const ALL_DAY = { value: '20261126', params: { VALUE: 'DATE' } }
+  const TIMED = { value: '20261126T180000', params: { TZID: 'America/New_York' } }
+
+  it('drops all-day closure notices by title only', () => {
+    for (const SUMMARY of [
+      'CLOSED', 'PAA CLOSED', 'paa closed', 'Closed for Thanksgiving', 'Academy Closed', '  CLOSED  ',
+      'Closed: Studio Maintenance', 'Studio Closed (Weather)',
+    ]) {
+      assert.equal(include({ UID: 'c@g', SUMMARY, DTSTART: ALL_DAY }), false, SUMMARY)
+    }
+    for (const SUMMARY of [
+      'Closed-toe Shoes Required: Glass Fusing',
+      'Closing Reception: Fall Show',
+      'Enclosed Book Binding Workshop',
+      'Holiday Open Studio (closed toe shoes)',
+    ]) {
+      assert.equal(include({ UID: 'k@g', SUMMARY, DTSTART: ALL_DAY }), true, SUMMARY)
+    }
+    assert.equal(
+      include({
+        UID: 'd@g', SUMMARY: 'Intro to Oil Painting', DTSTART: ALL_DAY,
+        DESCRIPTION: 'Studio closed after 4pm; parking lot closed',
+      }),
+      true,
+    )
+  })
+
+  it('keeps timed events even when the title reads like a closure', () => {
+    assert.equal(include({ UID: 't@g', SUMMARY: 'Closed Captioned Film Night', DTSTART: TIMED }), true)
+    assert.equal(include({ UID: 't2@g', SUMMARY: 'CLOSED', DTSTART: TIMED }), true)
+  })
+
   it('drops off-site events outside Summit County, keeps Peninsula off-site', () => {
     assert.equal(
       include({ UID: 'x@g', SUMMARY: 'Pop-up Show', LOCATION: 'Some Gallery, 123 Main St, Cleveland, OH 44113' }),
