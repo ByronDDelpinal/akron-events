@@ -54,16 +54,43 @@ describe('buildEventsUrl', () => {
 })
 
 describe('parseDateTimes', () => {
-  it('converts naive Eastern EDT (summer) to UTC', () => {
+  // The feed's datetimes are UTC without an offset (Katie Madio, shown as
+  // 4:30–6:30 PM ET, arrives as 21:30/23:30), so they pass through with "Z".
+  it('treats offset-less summer times as UTC', () => {
     const { start_at, end_at } = parseDateTimes(RIBBON)
-    assert.equal(start_at, '2026-07-14T20:00:00.000Z') // 16:00 EDT → 20:00 UTC
-    assert.equal(end_at,   '2026-07-14T21:00:00.000Z')
+    assert.equal(start_at, '2026-07-14T16:00:00.000Z')
+    assert.equal(end_at,   '2026-07-14T17:00:00.000Z')
   })
 
-  it('converts naive Eastern EST (winter) to UTC', () => {
+  it('treats offset-less winter times as UTC', () => {
     const { start_at, end_at } = parseDateTimes(FREEFORM_DEC())
-    assert.equal(start_at, '2026-12-09T21:30:00.000Z') // 16:30 EST → 21:30 UTC
-    assert.equal(end_at,   '2026-12-09T23:00:00.000Z')
+    assert.equal(start_at, '2026-12-09T16:30:00.000Z')
+    assert.equal(end_at,   '2026-12-09T18:00:00.000Z')
+  })
+
+  it('handles an event that crosses midnight UTC', () => {
+    const { start_at, end_at } = parseDateTimes({
+      startDateTime: '2026-12-01T23:00:00', endDateTime: '2026-12-02T01:00:00',
+    })
+    assert.equal(start_at, '2026-12-01T23:00:00.000Z')
+    assert.equal(end_at,   '2026-12-02T01:00:00.000Z')
+  })
+
+  it('respects an explicit Z or numeric offset', () => {
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-04T21:30:00Z' }).start_at,
+      '2026-12-04T21:30:00.000Z')
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-04T16:30:00-05:00' }).start_at,
+      '2026-12-04T21:30:00.000Z')
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-04T21:30:00z' }).start_at,
+      '2026-12-04T21:30:00.000Z')
+  })
+
+  it('maps a Katie Madio-style feed event (4:30-6:30 PM ET) to UTC', () => {
+    const { start_at, end_at } = parseDateTimes({
+      startDateTime: '2026-12-04T21:30:00', endDateTime: '2026-12-04T23:30:00',
+    })
+    assert.equal(start_at, '2026-12-04T21:30:00.000Z')
+    assert.equal(end_at,   '2026-12-04T23:30:00.000Z')
   })
 
   it('returns null end_at when noEndTime is set', () => {
@@ -72,10 +99,30 @@ describe('parseDateTimes', () => {
     assert.equal(end_at, null)
   })
 
-  it('drops the time for all-day (noTimes) events', () => {
+  it('anchors all-day (noTimes) events to midnight ET', () => {
     const { start_at, end_at } = parseDateTimes({ ...RIBBON, noTimes: true })
-    assert.equal(start_at, '2026-07-14T04:00:00.000Z') // midnight ET
+    assert.equal(start_at, '2026-07-14T04:00:00.000Z') // midnight EDT
     assert.equal(end_at, null)
+  })
+
+  it('reads a 00:00:00 all-day time as a date-only value', () => {
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-10T00:00:00', noTimes: true }).start_at,
+      '2026-12-10T05:00:00.000Z')
+  })
+
+  it('reads other midnight spellings as date-only for all-day events', () => {
+    for (const startDateTime of ['2026-12-10T00:00:00.000', '2026-12-10T00:00', '2026-12-10T00:00:00Z']) {
+      assert.equal(parseDateTimes({ startDateTime, noTimes: true }).start_at,
+        '2026-12-10T05:00:00.000Z', startDateTime)
+    }
+  })
+
+  it('maps a non-midnight all-day UTC instant to its Eastern date', () => {
+    // 05:00Z = midnight EST Dec 10; 03:00Z = 10 PM EST Dec 9.
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-10T05:00:00', noTimes: true }).start_at,
+      '2026-12-10T05:00:00.000Z')
+    assert.equal(parseDateTimes({ startDateTime: '2026-12-10T03:00:00', noTimes: true }).start_at,
+      '2026-12-09T05:00:00.000Z')
   })
 
   it('returns nulls when startDateTime is missing', () => {

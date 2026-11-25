@@ -30,8 +30,12 @@
  *   dedupe/suppression handles any overlap.
  *
  * Feed quirks handled:
- *   • Dates (`startDateTime`/`endDateTime`) are naive local Eastern strings
- *     ("2026-07-14T16:00:00"); converted with easternToIso (DST-aware).
+ *   • Dates (`startDateTime`/`endDateTime`) are UTC instants serialized
+ *     WITHOUT an offset ("2026-12-04T21:30:00"), not Eastern wall time —
+ *     e.g. Katie Madio's event, listed on the site as 4:30–6:30 PM ET, comes
+ *     through as 21:30/23:30. We append "Z" (feedUtcIso). All-day (`noTimes`)
+ *     events anchor to midnight ET on the Eastern calendar date; that anchor
+ *     is unverified (the live feed had no noTimes events on 2026-11-25).
  *   • Location comes in three shapes keyed by `addressCode`:
  *       - "Other Address"      → real street address in `address` (the venue
  *                                name lives in `address.name`, often null).
@@ -133,26 +137,66 @@ export function buildImageUrl(raw) {
 // ── Date / time ──────────────────────────────────────────────────────────────
 
 /**
- * Convert the feed's naive-Eastern datetime strings to UTC ISO.
+ * Normalize a feed timestamp to strict UTC ISO. ChamberMate emits UTC without
+ * an offset, so "Z" is appended only when neither "Z" nor a numeric offset is
+ * present (modeled on toUtcIso in lib/growthzone.js). Returns null when the
+ * value is empty or unparseable.
+ */
+function feedUtcIso(value) {
+  if (value == null) return null
+  const s = String(value).trim()
+  if (!s) return null
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s}Z`
+  const ms = Date.parse(normalized)
+  if (Number.isNaN(ms)) return null
+  return new Date(ms).toISOString()
+}
+
+const ET_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+
+/** Eastern calendar date ("YYYY-MM-DD") of a UTC ISO instant, or null. */
+function easternDateOf(iso) {
+  if (!iso) return null
+  const ms = Date.parse(iso)
+  if (Number.isNaN(ms)) return null
+  const parts = ET_DATE_FORMATTER.formatToParts(new Date(ms))
+  const lookup = Object.fromEntries(parts.map((p) => [p.type, p.value]))
+  return `${lookup.year}-${lookup.month}-${lookup.day}`
+}
+
+/**
+ * Convert the feed's offset-less UTC datetime strings to strict UTC ISO.
+ * Evidence: Katie Madio's event is shown on explorehudson.com as
+ * 4:30–6:30 PM ET and arrives as "2026-12-04T21:30:00" — i.e. UTC.
  * Returns { start_at, end_at }. end_at is null when the event has no end time
- * (`noEndTime`) or the field is missing. `noTimes` (all-day) events keep only
- * the date — a documented midnight fallback, used only when the feed itself
- * declares the event time-less.
+ * (`noEndTime`), is all-day (`noTimes`), or the field is missing.
+ *
+ * `noTimes` (all-day) events start at midnight ET on their Eastern calendar
+ * date: a bare/midnight time (00:00, 00:00:00[.000][Z]) is read as a date-only value (first 10 chars);
+ * any other time is treated as a UTC instant and mapped to its ET date. This
+ * all-day anchor is unverified against live data (no noTimes events were in
+ * the feed on 2026-11-25).
  */
 export function parseDateTimes(raw) {
   const start = raw?.startDateTime
   if (!start) return { start_at: null, end_at: null }
 
-  const startDate = String(start).slice(0, 10)
-  const startTime = raw?.noTimes ? '' : String(start).slice(11)
-  const start_at  = easternToIso(startDate, startTime)
-
-  let end_at = null
-  if (!raw?.noEndTime && !raw?.noTimes && raw?.endDateTime) {
-    const endDate = String(raw.endDateTime).slice(0, 10)
-    const endTime = String(raw.endDateTime).slice(11)
-    end_at = easternToIso(endDate, endTime)
+  if (raw?.noTimes) {
+    const s = String(start).trim()
+    const timePart = s.slice(11)
+    const date = (!timePart || /^00:00(?::00(?:\.0+)?)?Z?$/i.test(timePart))
+      ? s.slice(0, 10)
+      : easternDateOf(feedUtcIso(s))
+    return { start_at: date ? easternToIso(date, '00:00') : null, end_at: null }
   }
+
+  const start_at = feedUtcIso(start)
+  const end_at = (!raw?.noEndTime && raw?.endDateTime) ? feedUtcIso(raw.endDateTime) : null
   return { start_at, end_at }
 }
 
