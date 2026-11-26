@@ -34,6 +34,7 @@
 
 import { pathToFileURL } from 'node:url'
 import { runIcsScraper } from './lib/ics.js'
+import { classifySummitLocation } from './lib/summit-county.js'
 
 export const SOURCE_KEY = 'main_street_barberton'
 const FEED_URL = 'https://www.mainstreetbarberton.com/?post_type=tribe_events&ical=1&eventDisplay=list'
@@ -41,9 +42,33 @@ const FEED_URL = 'https://www.mainstreetbarberton.com/?post_type=tribe_events&ic
 // Governance entries on a community calendar — never public events.
 const MEETING_RE = /\b(city council|board meeting|committee|commission|trustees?)\b/i
 
-/** Drop meetings; everything else on the community calendar is fair game. */
+/**
+ * Summit gate: true when the VEVENT's LOCATION parses to a city that
+ * classifySummitLocation() confidently places OUT of county, or to a non-Ohio
+ * state. Unparseable / empty LOCATION falls to the in-county default venue, so
+ * it is kept (false). City-only classification needs no boundary preload.
+ */
+export function isOutOfScope(ev = {}) {
+  const parsed = parseLocation(ev.LOCATION ?? '')
+  if (!parsed) return false
+  const { city, state } = parsed.details
+  if (classifySummitLocation({ city }) === 'out') return true
+  return Boolean(state) && state !== 'OH'
+}
+
+/**
+ * Review hook (runIcsScraper `flagNeedsReview`): a parsed city the gate can't
+ * place ('unknown') goes to the admin queue rather than publishing silently.
+ */
+export function flagNeedsReview(ev = {}) {
+  const parsed = parseLocation(ev.LOCATION ?? '')
+  if (!parsed) return false
+  return classifySummitLocation({ city: parsed.details.city }) === 'unknown'
+}
+
+/** Drop meetings and out-of-county rows; the rest of the calendar is fair game. */
 export function includeEvent(ev = {}) {
-  return !MEETING_RE.test(ev.SUMMARY ?? '')
+  return !MEETING_RE.test(ev.SUMMARY ?? '') && !isOutOfScope(ev)
 }
 
 /** ICS CATEGORIES ("Music", "art class") + title keywords → category hint. */
@@ -62,6 +87,12 @@ export function mapCategory(ev = {}) {
  * 44203\, United States" (already unescaped by the parser). First segment is
  * the venue name unless it starts with a digit (bare address — let the
  * address-named-venue guard route it).
+ *
+ * City/state/zip are parsed from the chain, not assumed. 2026-11-26 (Rocket
+ * Arena leak): city was hardcoded 'Barberton', so a Cavs game at "Rocket
+ * Arena, 1 Center Ct, Cleveland, OH, 44115" was minted as a Barberton venue
+ * and sailed past the Summit gate. 'Barberton'/'OH' is now only the fallback
+ * when no city segment exists (name-only LOCATION); zip only when parsed.
  */
 export function parseLocation(loc = '') {
   const parts = String(loc).split(',').map((s) => s.trim()).filter(Boolean)
@@ -80,7 +111,25 @@ export function parseLocation(loc = '') {
     return { name: 'Lake Anna Park', details: { address: 'W Park Ave & 6th St NW', city: 'Barberton', state: 'OH', zip: '44203' } }
   }
   const address = parts[1] && /\d/.test(parts[1]) ? parts[1] : null
-  return { name, details: { address, city: 'Barberton', state: 'OH' } }
+  const rest = parts.slice(1)
+  const isRegionToken = (p) => REGION_ONLY.has(p.toLowerCase()) || /^[a-z]{2}$/i.test(p)
+  const parsedCity = rest.find((p) => p !== address && !/\d/.test(p) && !isRegionToken(p)) ?? null
+  // Combined "OH 44203" segment carries both state and zip.
+  const combined = rest.map((p) => p.match(/^([A-Za-z]{2})\s+(\d{5}(-\d{4})?)$/)).find(Boolean)
+  const stateTok = rest.find((p) => /^[a-z]{2}$/i.test(p) || /^ohio$/i.test(p)) ?? combined?.[1] ?? null
+  let parsedState = stateTok ? (/^ohio$/i.test(stateTok) ? 'OH' : stateTok.toUpperCase()) : null
+  const zip = rest.find((p) => /^\d{5}(-\d{4})?$/.test(p)) ?? combined?.[2] ?? null
+  // Feed often omits the state ("…, Barberton, 44203, United States"): an
+  // in-county city or an Ohio-range zip is enough to call it OH.
+  if (parsedCity && !parsedState &&
+      (classifySummitLocation({ city: parsedCity }) === 'in' || /^4[3-5]\d{3}/.test(zip ?? ''))) {
+    parsedState = 'OH'
+  }
+  const details = parsedCity
+    ? { address, city: parsedCity, state: parsedState }
+    : { address, city: 'Barberton', state: 'OH' }
+  if (zip) details.zip = zip
+  return { name, details }
 }
 
 async function main() {
@@ -89,6 +138,7 @@ async function main() {
     feedUrl:  FEED_URL,
     skipPast: true,   // stale recurring parents export 2023/24 dates — drop them
     includeEvent,
+    flagNeedsReview,  // parsed city the Summit gate can't place → admin queue
     mapCategory,
     parseLocation,
     mapTags: () => ['barberton', 'downtown-barberton', 'main-street-barberton'],

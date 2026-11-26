@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 process.env.VITE_SUPABASE_URL         = process.env.VITE_SUPABASE_URL         || 'https://dummy.supabase.co'
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'dummy-key'
 
-const { includeEvent, mapCategory, parseLocation, SOURCE_KEY } =
+const { includeEvent, mapCategory, parseLocation, isOutOfScope, flagNeedsReview, SOURCE_KEY } =
   await import('../scrape-main-street-barberton.js')
 const { isSelfCredit, isAggregatorSource } = await import('../lib/source-tiers.js')
 const { collectLinkDonations } = await import('../dedupe-cross-source.js')
@@ -65,6 +65,94 @@ describe('parseLocation (Tribe iCal LOCATION)', () => {
     const p = parseLocation('Barberton Public Library')
     assert.equal(p.name, 'Barberton Public Library')
     assert.equal(p.details.address, null)
+  })
+})
+
+describe('Summit gate (Rocket Arena leak 2026-11-26)', () => {
+  const ROCKET = 'Rocket Arena, 1 Center Ct, Cleveland, OH, 44115, United States'
+  const KAVE = 'Kavé Coffee Bar, 584 W. Tuscarawas, Barberton, OH, 44203, United States'
+
+  it('parses Cleveland/OH/44115 from the Rocket Arena chain and drops the event', () => {
+    const p = parseLocation(ROCKET)
+    assert.equal(p.name, 'Rocket Arena')
+    assert.deepEqual(p.details, { address: '1 Center Ct', city: 'Cleveland', state: 'OH', zip: '44115' })
+    assert.equal(isOutOfScope({ LOCATION: ROCKET }), true)
+    assert.equal(includeEvent({ SUMMARY: 'Cavaliers vs. Celtics', LOCATION: ROCKET }), false)
+  })
+  it('Kavé fixture parses Barberton 44203 and is included', () => {
+    const p = parseLocation(KAVE)
+    assert.deepEqual(p.details, { address: '584 W. Tuscarawas', city: 'Barberton', state: 'OH', zip: '44203' })
+    assert.equal(includeEvent({ SUMMARY: 'Open Mic Night', LOCATION: KAVE }), true)
+    assert.equal(flagNeedsReview({ LOCATION: KAVE }), false)
+  })
+  it('name-only LOCATION falls back to Barberton/OH with no zip', () => {
+    const p = parseLocation('Barberton Public Library')
+    assert.deepEqual(p.details, { address: null, city: 'Barberton', state: 'OH' })
+    assert.equal(includeEvent({ SUMMARY: 'Story Time', LOCATION: 'Barberton Public Library' }), true)
+  })
+  it('"Name, Akron, OH" parses to Akron and is included', () => {
+    const p = parseLocation('Summit Artspace, Akron, OH')
+    assert.equal(p.details.city, 'Akron')
+    assert.equal(p.details.state, 'OH')
+    assert.equal(p.details.zip, undefined)
+    assert.equal(includeEvent({ SUMMARY: 'Gallery Night', LOCATION: 'Summit Artspace, Akron, OH' }), true)
+  })
+  it('"Ohio" state token normalizes to OH', () => {
+    assert.equal(parseLocation('Hall, 1 Main St, Akron, Ohio').details.state, 'OH')
+  })
+  it('Lake Anna and empty LOCATION are included', () => {
+    assert.equal(includeEvent({ SUMMARY: 'Lake Anna Concert Series', LOCATION: 'Lake Anna W. Park Ave/6th St NW' }), true)
+    assert.equal(parseLocation('Lake Anna W. Park Ave/6th St NW').details.zip, '44203')
+    assert.equal(includeEvent({ SUMMARY: 'Summer Crawl', LOCATION: '' }), true)
+    assert.equal(includeEvent({ SUMMARY: 'Summer Crawl' }), true)
+    assert.equal(isOutOfScope({}), false)
+  })
+  it('out-of-state LOCATION (Pittsburgh, PA) is excluded', () => {
+    assert.equal(isOutOfScope({ LOCATION: 'Acrisure Stadium, Pittsburgh, PA' }), true)
+    assert.equal(includeEvent({ SUMMARY: 'Steelers Game', LOCATION: 'Acrisure Stadium, Pittsburgh, PA' }), false)
+  })
+  it('meeting filter still drops City Council Meeting at an in-county venue', () => {
+    assert.equal(includeEvent({ SUMMARY: 'City Council Meeting', LOCATION: KAVE }), false)
+  })
+  it('flags an unrecognized Ohio city for review, not for drop', () => {
+    const ev = { SUMMARY: 'Pop-up', LOCATION: 'Somewhere Hall, 12 Elm St, Atlantis, OH, 44000' }
+    assert.equal(includeEvent(ev), true)
+    assert.equal(flagNeedsReview(ev), true)
+    assert.equal(flagNeedsReview({ LOCATION: '' }), false)
+  })
+  it('city + zip with no state defaults state to OH (live library/Ignite strings)', () => {
+    assert.deepEqual(parseLocation('Barberton Public Library, 602 W Park Ave, Barberton, 44203, United States').details,
+      { address: '602 W Park Ave', city: 'Barberton', state: 'OH', zip: '44203' })
+    assert.equal(parseLocation('Ignite Brewing Company, 600 W Tuscarawas Ave, Barberton, 44203, United States').details.state, 'OH')
+    // unknown city but Ohio-range zip → OH; unknown city, no zip → no state guessed
+    assert.equal(parseLocation('Hall, 1 Elm St, Atlantis, 44999').details.state, 'OH')
+    assert.equal(parseLocation('Hall, 1 Elm St, Atlantis').details.state, null)
+  })
+  it('state token is case-insensitive and uppercased', () => {
+    assert.equal(parseLocation('Hall, 1 Main St, Akron, oh, 44308').details.state, 'OH')
+    assert.equal(parseLocation('Hall, 1 Main St, Akron, oh, 44308').details.city, 'Akron')
+    const pa = { SUMMARY: 'Show', LOCATION: 'Club, 1 Penn Ave, Erie, pa' }
+    assert.equal(parseLocation(pa.LOCATION).details.state, 'PA')
+    assert.equal(includeEvent(pa), false)
+  })
+  it('combined "OH 44203" segment splits into state + zip', () => {
+    assert.deepEqual(parseLocation('Kavé Coffee Bar, 584 W. Tuscarawas, Barberton, OH 44203').details,
+      { address: '584 W. Tuscarawas', city: 'Barberton', state: 'OH', zip: '44203' })
+    const pgh = { SUMMARY: 'Game', LOCATION: 'Stadium, 100 Art Rooney Ave, Pittsburgh, PA 15212' }
+    assert.equal(parseLocation(pgh.LOCATION).details.zip, '15212')
+    assert.equal(includeEvent(pgh), false)
+  })
+  it('number-less street in slot 2 is read as the city → flagged for review, not dropped', () => {
+    const ev = { SUMMARY: 'Pop-up', LOCATION: 'Venue, Main St, Barberton, OH' }
+    assert.equal(parseLocation(ev.LOCATION).details.city, 'Main St')
+    assert.equal(includeEvent(ev), true)
+    assert.equal(flagNeedsReview(ev), true)
+  })
+  it('wires flagNeedsReview into the runIcsScraper config', () => {
+    const src = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../scrape-main-street-barberton.js'),
+      'utf8')
+    assert.match(src, /^\s*flagNeedsReview,/m)
   })
 })
 
