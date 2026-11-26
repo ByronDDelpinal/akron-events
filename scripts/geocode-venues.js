@@ -261,6 +261,53 @@ export function passesAddressGate(venue, result) {
   return inSanityBox(lng, lat)
 }
 
+// A unit designator at the very END of a street string: "Ste 203",
+// ", Suite B", "#4", "Apt 4C", "Fl 2", "2nd Floor", "STE. 203". The keyword
+// must not run into more letters ("Unit Dr", "Flint" don't count).
+const UNIT_ID = String.raw`(?:\d[\w-]*|[a-z]\d*)`
+const TRAILING_UNIT_RE = new RegExp(
+  String.raw`(?:\s*,\s*|\s+)(?:` +
+    String.raw`(?:ste|suite|unit|apt|apartment|fl|floor|rm|room|bldg|building)(?![a-z])\.?\s*#?\s*${UNIT_ID}` +
+    String.raw`|#\s*${UNIT_ID}` +
+    String.raw`|\d+(?:st|nd|rd|th)\s+(?:fl|floor)` +
+  String.raw`)\s*$`,
+  'i',
+)
+const ROUTE_WORD_RE = /^(?:route|rte|rt|sr|hwy|highway|us|cr|i)\.?$/i
+
+/**
+ * Remove a TRAILING unit designator from a street address, for the
+ * geocodeAddress miss fallback. Returns the trimmed remainder, or null when
+ * nothing was removed (or the input is null/empty/not a string).
+ *
+ * End-anchored on purpose: only a unit at the end of the string is touched,
+ * so "#1 Main St" or "100 Unit Dr" (where the "unit" text is part of the
+ * street itself) are left alone. The remainder must also be non-empty and
+ * start with a digit (a house number) followed by at least one alphabetic
+ * street word — stripping "Suite 5" down to nothing, "123 Rm 5" down to a
+ * bare "123", or leaving a street name with no number, would make the retry
+ * less precise than the original query, which is the opposite of the point.
+ * A "#N" right after a route word ("State Route #8", "SR #8") is the route
+ * number, not a unit, and is never stripped.
+ */
+export function stripUnitDesignator(street) {
+  if (typeof street !== 'string') return null
+  const trimmed = street.trim()
+  if (!trimmed) return null
+  const m = trimmed.match(TRAILING_UNIT_RE)
+  if (!m) return null
+  const rest = trimmed.slice(0, m.index).replace(/[\s,]+$/, '')
+  const tokens = rest.split(/\s+/).filter(Boolean)
+  // House number first, then at least one alphabetic street word ("123 Rm 5"
+  // would otherwise strip down to a bare "123").
+  if (tokens.length < 2 || !/^\d/.test(tokens[0])) return null
+  if (!tokens.slice(1).some((t) => /[a-z]/i.test(t))) return null
+  // "#8" right after a route word is the route number, not a unit
+  // ("1600 State Route #8", "SR #8", "Hwy #8").
+  if (/^[\s,]*#/.test(m[0]) && ROUTE_WORD_RE.test(tokens[tokens.length - 1])) return null
+  return rest
+}
+
 /**
  * Human-readable reason a result failed passesAddressGate, for the skip
  * report. Checked in the same order as the gate itself.
@@ -281,9 +328,23 @@ function addressGateFailureReason(venue, result) {
  * Geocode one venue via Nominatim's structured search — street/city/state/
  * postalcode as separate params rather than one free-text string, which
  * lets Nominatim's own address parser (rather than ours) resolve ambiguity.
- * Returns the raw top result object, or null if Nominatim returned nothing.
+ *
+ * Unit fallback: Nominatim's structured `street` usually misses on a
+ * trailing unit ("123 Main St Ste 203"). ONLY when the first query returns
+ * nothing AND stripUnitDesignator() finds a trailing unit, one more query is
+ * sent with the same params and the stripped street. A first-query hit that
+ * later fails the quality gate is NOT retried — the gate's verdict stands.
+ * A NominatimBlockedError on either query propagates to the caller (which
+ * aborts the run), exactly as before. venues.address itself is never
+ * rewritten; the stripped street is a query-time value only.
+ *
+ * `fetchJson` is injectable (defaults to the paced nominatimFetch) so tests
+ * can drive the fallback without network.
+ *
+ * Returns `{ result, unitStripped }` — the raw top result object and whether
+ * it came from the stripped-street retry — or null if nothing matched.
  */
-export async function geocodeAddress(v) {
+export async function geocodeAddress(v, { fetchJson = nominatimFetch } = {}) {
   const params = new URLSearchParams({
     format: 'json',
     addressdetails: '1',
@@ -296,9 +357,14 @@ export async function geocodeAddress(v) {
   if (v.state) params.set('state', v.state)
   if (v.zip) params.set('postalcode', v.zip)
 
-  const url = `https://nominatim.openstreetmap.org/search?${params}`
-  const json = await nominatimFetch(url)
-  return Array.isArray(json) && json.length ? json[0] : null
+  const first = await fetchJson(`https://nominatim.openstreetmap.org/search?${params}`)
+  if (Array.isArray(first) && first.length) return { result: first[0], unitStripped: false }
+
+  const stripped = stripUnitDesignator(v.address)
+  if (!stripped) return null
+  params.set('street', stripped)
+  const retry = await fetchJson(`https://nominatim.openstreetmap.org/search?${params}`)
+  return Array.isArray(retry) && retry.length ? { result: retry[0], unitStripped: true } : null
 }
 
 // ── --names mode: gate logic (exported pure functions, unit-tested) ───────
@@ -1140,9 +1206,10 @@ async function main() {
     if (!address) { skipped.push({ v, why: 'no address' }); continue }
 
     try {
-      const result = await geocodeAddress(v)
+      const geo = await geocodeAddress(v)
 
-      if (!result) { failed.push({ v, why: 'no result' }); continue }
+      if (!geo) { failed.push({ v, why: 'no result' }); continue }
+      const { result, unitStripped } = geo
       if (!passesAddressGate(v, result)) {
         skipped.push({ v, why: addressGateFailureReason(v, result) }); continue
       }
@@ -1156,7 +1223,7 @@ async function main() {
         if (upErr) { failed.push({ v, why: upErr.message }); continue }
       }
       updated++
-      console.log(`  ✓ ${v.name} → ${lat.toFixed(6)}, ${lng.toFixed(6)}`)
+      console.log(`  ✓ ${v.name} → ${lat.toFixed(6)}, ${lng.toFixed(6)}${unitStripped ? ' (unit stripped)' : ''}`)
     } catch (err) {
       if (err instanceof NominatimBlockedError) {
         blocked = true

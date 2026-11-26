@@ -481,6 +481,30 @@ function printUmbrellaPlan(data) {
 
 // ── Geocode mode (network; JSON write-back only with --write) ────────────────
 
+/**
+ * Geocode one porch and run every acceptance check (house-number match,
+ * address gate, Summit bbox, Highland Square bbox). Pure apart from the
+ * Nominatim call, which goes through geocodeAddress — `fetchJson` is passed
+ * straight through so tests can stub it. Returns { venueLike, result, lat,
+ * lng, why } where `why` is null for an accepted hit, else the reason.
+ */
+export async function geocodePorch(p, { fetchJson } = {}) {
+  const venueLike = { address: `${p.houseNumber} ${p.street}`, city: 'Akron', state: 'OH', zip: '44303' }
+  const geo = await geocodeAddress(venueLike, { fetchJson })
+  const result = geo?.result ?? null
+  const gotHouse = result?.address?.house_number ?? null
+  const lat = result ? parseFloat(result.lat) : NaN
+  const lng = result ? parseFloat(result.lon) : NaN
+
+  let why = null
+  if (!result) why = 'no result'
+  else if (String(gotHouse) !== String(p.houseNumber)) why = `house number mismatch (want ${p.houseNumber}, got ${gotHouse ?? 'none'})`
+  else if (!passesAddressGate(venueLike, result)) why = 'failed address-precision/zip/sanity gate'
+  else if (!inSummitBbox(lng, lat)) why = 'outside Summit bbox'
+  else if (!inHighlandSquareBbox(lat, lng)) why = 'outside Highland Square bbox'
+  return { venueLike, result, lat, lng, why }
+}
+
 async function runGeocode(data, write) {
   const candidates = data.porches.filter(
     (p) => p.confidence === 'HIGH' && !p.venueOverride && p.lat == null && p.street && p.houseNumber
@@ -491,18 +515,7 @@ async function runGeocode(data, write) {
   let accepted = 0
   const rejected = []
   for (const p of candidates) {
-    const venueLike = { address: `${p.houseNumber} ${p.street}`, city: 'Akron', state: 'OH', zip: '44303' }
-    const result = await geocodeAddress(venueLike)
-    const gotHouse = result?.address?.house_number ?? null
-    const lat = result ? parseFloat(result.lat) : NaN
-    const lng = result ? parseFloat(result.lon) : NaN
-
-    let why = null
-    if (!result) why = 'no result'
-    else if (String(gotHouse) !== String(p.houseNumber)) why = `house number mismatch (want ${p.houseNumber}, got ${gotHouse ?? 'none'})`
-    else if (!passesAddressGate(venueLike, result)) why = 'failed address-precision/zip/sanity gate'
-    else if (!inSummitBbox(lng, lat)) why = 'outside Summit bbox'
-    else if (!inHighlandSquareBbox(lat, lng)) why = 'outside Highland Square bbox'
+    const { venueLike, result, lat, lng, why } = await geocodePorch(p)
 
     if (why) {
       console.log(`  ✖ porch ${p.porch} "${venueLike.address}" — ${why}`)

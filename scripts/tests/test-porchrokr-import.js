@@ -30,6 +30,7 @@ import {
   stageSourceId,
   slotInstants,
   inHighlandSquareBbox,
+  geocodePorch,
   LOGISTICS_MARKER,
   UMBRELLA_TAGS,
 } from '../import-porchrokr.js'
@@ -481,5 +482,44 @@ describe('researched artist links — act.link → "Listen: <url>" final sentenc
       const problems = validateDataFile(mutated)
       assert.ok(problems.some((p) => p.startsWith('stage ') && p.includes('link platform')), JSON.stringify(problems))
     })
+  })
+})
+
+// Pins the --geocode path against geocodeAddress's return shape
+// ({ result, unitStripped } | null): a shape change must fail here, not
+// silently reject every porch as "house number mismatch".
+describe('geocodePorch (--geocode path, stubbed Nominatim)', () => {
+  const porch = { porch: 99, houseNumber: '88', street: 'Test Ave' }
+  const hit = {
+    addresstype: 'building', class: 'building', type: 'house',
+    lat: '41.095', lon: '-81.535', display_name: '88 Test Ave',
+    address: { house_number: '88', postcode: '44303' },
+  }
+  const stub = (responses, urls = []) => async (url) => { urls.push(url); return responses.shift() }
+
+  it('accepts a matching in-bbox hit and returns its coords', async () => {
+    const urls = []
+    const out = await geocodePorch(porch, { fetchJson: stub([[hit]], urls) })
+    assert.equal(out.why, null)
+    assert.equal(out.result, hit)
+    assert.equal(out.lat, 41.095)
+    assert.equal(out.lng, -81.535)
+    assert.equal(urls.length, 1)
+    assert.equal(new URL(urls[0]).searchParams.get('street'), '88 Test Ave')
+  })
+  it('reports no result on an empty response', async () => {
+    const out = await geocodePorch(porch, { fetchJson: stub([[]]) })
+    assert.equal(out.why, 'no result')
+    assert.equal(out.result, null)
+  })
+  it('rejects a house-number mismatch', async () => {
+    const other = { ...hit, address: { ...hit.address, house_number: '90' } }
+    const out = await geocodePorch(porch, { fetchJson: stub([[other]]) })
+    assert.match(out.why, /house number mismatch \(want 88, got 90\)/)
+  })
+  it('rejects a hit outside Highland Square', async () => {
+    const far = { ...hit, lat: '41.06', lon: '-81.50' }
+    const out = await geocodePorch(porch, { fetchJson: stub([[far]]) })
+    assert.equal(out.why, 'outside Highland Square bbox')
   })
 })

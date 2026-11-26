@@ -17,6 +17,7 @@ import {
   createRateLimiter,
   chunkIds, narrowAndLimit, VENUE_ID_CHUNK_SIZE,
   deriveNameModeAddress, buildNamesUpdatePayload, runNamesMode,
+  stripUnitDesignator, geocodeAddress,
 } from '../geocode-venues.js'
 import { __setClientForTests } from '../lib/supabase-admin.js'
 
@@ -109,6 +110,102 @@ describe('address mode: passesAddressGate', () => {
 })
 
 // ── --names mode ─────────────────────────────────────────────────────
+
+describe('address mode: stripUnitDesignator', () => {
+  const strips = [
+    ['123 Main St Ste 203', '123 Main St'],
+    ['123 Main St, Suite B', '123 Main St'],
+    ['123 Main St #4', '123 Main St'],
+    ['123 Main St Unit 5', '123 Main St'],
+    ['123 Main St Apt 4C', '123 Main St'],
+    ['123 Main St Fl 2', '123 Main St'],
+    ['123 Main St 2nd Floor', '123 Main St'],
+    ['123 Main St STE. 203', '123 Main St'],
+    ['1600 State Route 8 #4', '1600 State Route 8'],
+  ]
+  for (const [input, want] of strips) {
+    it(`strips the trailing unit from "${input}"`, () => {
+      assert.equal(stripUnitDesignator(input), want)
+    })
+  }
+  const untouched = [
+    '#1 Main St', '1000 SR 8', '100 Unit Dr', '1989 Front St', 'Suite 5', '', null, undefined, 42,
+    '1600 State Route #8', '1000 SR #8', '200 Hwy #8', '123 Rm 5',
+  ]
+  for (const input of untouched) {
+    it(`returns null for ${JSON.stringify(input)}`, () => {
+      assert.equal(stripUnitDesignator(input), null)
+    })
+  }
+})
+
+describe('address mode: geocodeAddress unit-strip fallback', () => {
+  const hit = {
+    addresstype: 'amenity', class: 'amenity', type: 'theatre',
+    lat: '41.081', lon: '-81.519', address: { postcode: '44308' },
+  }
+  const venue = { address: '123 Main St Ste 203', city: 'Akron', state: 'OH', zip: '44308' }
+  function stubFetch(responses) {
+    const urls = []
+    const fetchJson = async (url) => {
+      urls.push(url)
+      const next = responses.shift()
+      if (next instanceof Error) throw next
+      return next
+    }
+    return { urls, fetchJson }
+  }
+  const streetOf = (url) => new URL(url).searchParams.get('street')
+
+  it('a miss with a trailing unit retries once with the stripped street', async () => {
+    const { urls, fetchJson } = stubFetch([[], [hit]])
+    const geo = await geocodeAddress(venue, { fetchJson })
+    assert.equal(urls.length, 2)
+    assert.equal(streetOf(urls[0]), '123 Main St Ste 203')
+    assert.equal(streetOf(urls[1]), '123 Main St')
+    assert.equal(new URL(urls[1]).searchParams.get('postalcode'), '44308')
+    assert.deepEqual(geo, { result: hit, unitStripped: true })
+  })
+  it('a first-query hit makes exactly one call and is not flagged', async () => {
+    const { urls, fetchJson } = stubFetch([[hit]])
+    const geo = await geocodeAddress(venue, { fetchJson })
+    assert.equal(urls.length, 1)
+    assert.deepEqual(geo, { result: hit, unitStripped: false })
+  })
+  it('a miss with no unit does not retry', async () => {
+    const { urls, fetchJson } = stubFetch([[]])
+    const geo = await geocodeAddress({ ...venue, address: '123 Main St' }, { fetchJson })
+    assert.equal(urls.length, 1)
+    assert.equal(geo, null)
+  })
+  it('miss then miss returns null', async () => {
+    const { urls, fetchJson } = stubFetch([[], []])
+    assert.equal(await geocodeAddress(venue, { fetchJson }), null)
+    assert.equal(urls.length, 2)
+  })
+  it('a blocked error on the retry propagates', async () => {
+    class FakeBlocked extends Error {}
+    const { fetchJson } = stubFetch([[], new FakeBlocked('blocked')])
+    await assert.rejects(geocodeAddress(venue, { fetchJson }), FakeBlocked)
+  })
+  it('a first-query hit that fails the gate is not retried', async () => {
+    const road = { ...hit, addresstype: 'road', class: 'highway', type: 'residential' }
+    const { urls, fetchJson } = stubFetch([[road]])
+    const geo = await geocodeAddress(venue, { fetchJson })
+    assert.equal(urls.length, 1)
+    assert.equal(passesAddressGate(venue, geo.result), false)
+  })
+  it('the gate still rejects a stripped hit that is a road or the wrong zip', async () => {
+    const road = { ...hit, addresstype: 'road', class: 'highway', type: 'residential' }
+    const wrongZip = { ...hit, address: { postcode: '44240' } }
+    for (const bad of [road, wrongZip]) {
+      const { fetchJson } = stubFetch([[], [bad]])
+      const geo = await geocodeAddress(venue, { fetchJson })
+      assert.equal(geo.unitStripped, true)
+      assert.equal(passesAddressGate(venue, geo.result), false)
+    }
+  })
+})
 
 describe('names mode: inSummitBbox', () => {
   it('accepts a coordinate well inside Summit County (downtown Akron)', () => {
