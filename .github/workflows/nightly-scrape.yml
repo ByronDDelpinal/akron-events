@@ -55,7 +55,7 @@
 # log, 9 failures (the 15%-of-plan threshold is ~20, so the job was green),
 # 256 events inserted, 3,645 updated.
 #
-# Why `0 2 * * *` (02:00 UTC = 10pm EDT / 9pm EST). Note this fires on UTC
+# Why `17 2 * * *` (02:17 UTC = 10:17pm EDT / 9:17pm EST). Note this fires on UTC
 # day D but is the ET evening of D-1.
 #
 # Byron reevaluated the whole nightly chain against one hard constraint:
@@ -115,7 +115,17 @@
 # moving any one of these times requires re-checking the others.
 #
 #   schedule:
-#     - cron: '0 2 * * *'   # 10pm EDT / 9pm EST — see rationale above.
+#     - cron: '17 2 * * *'   # 10:17pm EDT / 9:17pm EST — see rationale above.
+#
+# Why minute 17 and not minute 0: GitHub queues scheduled runs, and the top
+# of the hour is its most congested slot. Measured 2026-10-29 → 2026-11-27,
+# all 30 scheduled runs of `0 2 * * *` started 6–10 hours late (07:51–11:54
+# UTC, creeping later), which put the scrape AFTER the data pipeline, fix
+# sweep and QA it is meant to feed, and once (11-24) on top of the digest
+# send. An off-the-hour minute is GitHub's own recommendation for reducing
+# that delay. It is a mitigation, not a guarantee: if runs still start hours
+# late, the reliable fix is an external scheduler calling
+# `gh workflow run nightly-scrape.yml`.
 #
 # Timeout: 73.6 measured minutes of scraper time, plus setup, the Chrome
 # install, dedupe, geocode and the report, lands close to 80 minutes total.
@@ -155,7 +165,7 @@ on:
     # 10pm EDT / 9pm EST — see the SCHEDULE block in the header comment
     # above for the full rationale (DST drift, why not 04:00 UTC, and the
     # easternTodayIso invariant that makes this hour safe).
-    - cron: '0 2 * * *'
+    - cron: '17 2 * * *'
   workflow_dispatch:
     inputs:
       group:
