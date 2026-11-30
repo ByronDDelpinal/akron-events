@@ -14,7 +14,9 @@
  *      is a <div class="… time-slot-list" data-id="YYYYMMDDhhmm…"> whose:
  *        • data-id starts with the Eastern calendar date (YYYYMMDD) then the UTC
  *          start (hhmm) — this is our authoritative, year-bearing date (the
- *          human-visible "Sun, September 13" label carries NO year).
+ *          human-visible "Sun, September 13" label carries NO year). The hhmm
+ *          is UTC, so an evening Eastern start can fall on the NEXT UTC day
+ *          (9 PM EDT Sep 13 → "20260913" + "0100" = 01:00Z Sep 14).
  *        • .title-truncate = title, .text-sm.text-greythree = time range,
  *          .bg-announcement = availability, /p/n/<token> = detail link.
  *      Paginated via a "Load More" <a href="…?start_date=…"> in the raw HTML.
@@ -115,6 +117,27 @@ export function resolveCardDate(dataId, dateText, todayIso = easternTodayIso()) 
   const [ty, tm] = todayIso.split('-').map(Number)
   const year = month < tm ? ty + 1 : ty  // month earlier than today → next year
   return `${year}-${pad2(month)}-${pad2(day)}`
+}
+
+/**
+ * Real start instant from the data-id's UTC hhmm (digits 9-12), or null.
+ * The 8-digit prefix must equal `dateIso` (the Eastern date). Because hhmm is
+ * UTC, the instant is on that UTC day or the next; we pick the one whose
+ * America/New_York date is `dateIso`. Pure; exported for tests.
+ */
+export function startIsoFromDataId(dataId, dateIso) {
+  const m = String(dataId ?? '').match(/^(\d{8})(\d{2})(\d{2})/)
+  if (!m || !dateIso) return null
+  const hh = +m[2], mm = +m[3]
+  if (hh > 23 || mm > 59) return null
+  if (m[1] !== String(dateIso).replace(/-/g, '')) return null
+  const [y, mo, d] = String(dateIso).split('-').map(Number)
+  // Fall-back day (25h): an hh matching both offsets resolves to offset 0 (earlier instant).
+  for (const off of [0, 1]) {
+    const ms = Date.UTC(y, mo - 1, d + off, hh, mm)
+    if (easternTodayIso(new Date(ms)) === dateIso) return new Date(ms).toISOString()
+  }
+  return null
 }
 
 /**
@@ -249,17 +272,24 @@ export function buildRow(card, detail = null, todayIso = easternTodayIso()) {
   const dateIso = resolveCardDate(card.dataId, card.dateText, todayIso)
   if (!dateIso) return { skip: 'nodata' }
 
-  const startTime = parseStartTime(card.timeText)
-  // SANCTIONED-DEFAULT-TIME: no parseable start time, so keep the date and use
-  // the noon-Eastern placeholder. time_inferred makes upsertEventSafe append the
-  // placeholder-time note and set needs_review (scripts/lib/inferred-time.js);
-  // it is a transient key and never reaches Postgres. An end time is meaningless
-  // against an invented start, so end_at is forced to null.
-  const timeInferred = !startTime
-  const start_at = easternToIso(dateIso, startTime || '12:00 pm')
+  // Start precedence: time text, then the data-id's UTC hhmm, then noon.
+  // data-id UTC hhmm is a real source time → not inferred.
+  const parsedStart = parseStartTime(card.timeText)
+  const dataIdStart = parsedStart ? null : startIsoFromDataId(card.dataId, dateIso)
+  // SANCTIONED-DEFAULT-TIME: no text time and no usable data-id time, so keep
+  // the date and use the noon-Eastern placeholder. time_inferred makes
+  // upsertEventSafe append the placeholder-time note and set needs_review
+  // (scripts/lib/inferred-time.js); it is a transient key and never reaches
+  // Postgres. An end time is meaningless against an invented start, so end_at
+  // is forced to null.
+  const timeInferred = !parsedStart && !dataIdStart
+  const start_at = parsedStart
+    ? easternToIso(dateIso, parsedStart)
+    : (dataIdStart ?? easternToIso(dateIso, '12:00 pm'))
   if (!start_at) return { skip: 'nodata' }
   const endTime = timeInferred ? null : parseEndTime(card.timeText)
-  const end_at = endTime ? easternToIso(dateIso, endTime) : null
+  let end_at = endTime ? easternToIso(dateIso, endTime) : null
+  if (end_at && end_at <= start_at) end_at = null
 
   // Summit gate on the detail address city (studio = Copley = in). With no
   // detail we trust the fixed studio venue (this source IS the studio).

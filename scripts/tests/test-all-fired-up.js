@@ -25,6 +25,7 @@ import {
   SOURCE_KEY,
   parseStackHtml,
   resolveCardDate,
+  startIsoFromDataId,
   parseStartTime,
   parseEndTime,
   isNonEvent,
@@ -32,6 +33,7 @@ import {
   buildRow,
   mapTags,
 } from '../scrape-all-fired-up.js'
+import { easternToIso } from '../lib/normalize.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fx = (name) => readFileSync(resolve(__dirname, 'fixtures', name), 'utf8')
@@ -192,21 +194,33 @@ describe('buildRow', () => {
     assert.equal(venueSpec.city, 'Copley')  // falls back to the fixed studio venue
   })
 
-  it('empty timeText: keeps date, noon placeholder, time_inferred, end_at null', () => {
+  it('empty timeText: uses the data-id UTC start, not inferred', () => {
     const summer = buildRow({ title: 'Open Studio', token: 'abc', dataId: '2026091320001358330', timeText: '' }, null, TODAY)
-    assert.equal(summer.row.start_at, '2026-09-13T16:00:00.000Z') // noon EDT
+    assert.equal(summer.row.start_at, '2026-09-13T20:00:00.000Z') // 4 PM EDT
+    assert.ok(!summer.row.time_inferred)
     assert.equal(summer.row.end_at, null)
-    assert.equal(summer.row.time_inferred, true)
     const winter = buildRow({ title: 'Open Studio', token: 'abc', dataId: '2026121520001358330', timeText: null }, null, TODAY)
-    assert.equal(winter.row.start_at, '2026-12-15T17:00:00.000Z') // noon EST
+    assert.equal(winter.row.start_at, '2026-12-15T20:00:00.000Z') // 3 PM EST
+    assert.ok(!winter.row.time_inferred)
     assert.equal(winter.row.end_at, null)
-    assert.equal(winter.row.time_inferred, true)
   })
 
-  it('"6-8 PM" (unparseable start): placeholder noon and no end_at', () => {
-    const { row } = buildRow({ title: 'Open Studio', token: 'abc', dataId: '2026091320001358330', timeText: '6-8 PM' }, null, TODAY)
+  it('"6-8 PM": start from data-id, end 8 PM', () => {
+    const { row } = buildRow({ title: 'Open Studio', token: 'abc', dataId: '2026091322001358330', timeText: '6-8 PM' }, null, TODAY)
+    assert.equal(row.start_at, '2026-09-13T22:00:00.000Z')
+    assert.equal(row.end_at, '2026-09-14T00:00:00.000Z')
+    assert.ok(!row.time_inferred)
+  })
+
+  it('no usable data-id → noon placeholder + time_inferred', () => {
+    for (const dataId of ['20260913', '2026091399991358330']) {
+      const { row } = buildRow({ title: 'Open Studio', token: 'abc', dataId, timeText: '' }, null, TODAY)
+      assert.equal(row.start_at, '2026-09-13T16:00:00.000Z') // noon EDT
+      assert.equal(row.time_inferred, true)
+      assert.equal(row.end_at, null)
+    }
+    const { row } = buildRow({ title: 'Open Studio', token: 'abc', dataId: null, dateText: 'Sun, September 13', timeText: '' }, null, TODAY)
     assert.equal(row.start_at, '2026-09-13T16:00:00.000Z')
-    assert.equal(row.end_at, null)
     assert.equal(row.time_inferred, true)
   })
 
@@ -224,6 +238,22 @@ describe('buildRow', () => {
     const cows = cardFor(/Mini-Cows/)
     const offsite = { ...parseDetail(COWS), city: 'Kent', addressLine: '123 Main St', zip: '44240' }
     assert.equal(buildRow(cows, offsite, TODAY).skip, 'out')
+  })
+})
+
+describe('startIsoFromDataId', () => {
+  it('late-evening UTC rollover: hhmm lands on the next UTC day', () => {
+    assert.equal(startIsoFromDataId('2026091301001', '2026-09-13'), '2026-09-14T01:00:00.000Z') // 9 PM EDT
+    assert.equal(startIsoFromDataId('2026121502001', '2026-12-15'), '2026-12-16T02:00:00.000Z') // 9 PM EST
+  })
+
+  it('data-id agrees with the time text on every fixture card', () => {
+    const timed = parseStackHtml(STACK).filter((c) => parseStartTime(c.timeText))
+    assert.ok(timed.length > 0)
+    for (const c of timed) {
+      const date = resolveCardDate(c.dataId, c.dateText, TODAY)
+      assert.equal(startIsoFromDataId(c.dataId, date), easternToIso(date, parseStartTime(c.timeText)), c.title)
+    }
   })
 })
 
