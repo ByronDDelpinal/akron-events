@@ -24,9 +24,11 @@
  *     2026-07-27: local 2026-12-02 08:00 was published as 12:00Z = 07:00 EST),
  *     and all-day rows land at 03:00Z, i.e. the PREVIOUS day at 11pm ET.
  *     We anchor to the local `start_date`/`end_date` with easternToIso instead.
- *   • The "drink-special" category (House Wine Wednesday etc.) is a pricing
- *     promo, not an event — skipped, same reasoning that kept Fun'N'Stuff's
- *     specials page out of the census Build list.
+ *   • Pricing promos (House Wine Wednesday, half-price bottles) are not
+ *     events — skipped when EITHER the "drink-special" category OR a
+ *     promo title matches, because the feed has dropped categories from these
+ *     rows (seen 2026-12-01). Same reasoning that kept Fun'N'Stuff's specials
+ *     page out of the census Build list.
  *   • No venue objects in the feed — everything pins to the single Wine Mill
  *     venue record.
  *
@@ -64,10 +66,25 @@ const VENUE_DETAILS = {
 
 // ── Pure helpers (exported for tests) ───────────────────────────────────────
 
-/** Skip pricing promos — "drink-special" category entries are not events. */
+/** Titles that mark a pricing promo rather than an event. */
+export const PROMO_TITLE_RE = /\bhouse wine\b|\b(?:half|1\/2)[ -]price\b|\bdrink specials?\b/i
+
+/** Titles that name a real event — kept even when they also mention a promo. */
+export const EVENT_TITLE_RE = /\b(?:live music|trivia|tasting|band|dj|karaoke)\b/i
+
+/**
+ * Skip pricing promos — they are not events. Matches the "drink-special"
+ * category OR a promo title (stripHtml'd), since the feed sometimes ships
+ * these rows with no categories at all (seen 2026-12-01). The category is
+ * authoritative; otherwise a real-event title (live music, trivia, tasting…)
+ * wins over a promo phrase, so "Half Price Apps & Live Music" stays.
+ */
 export function includeEvent(ev = {}) {
   const slugs = (ev.categories ?? []).map((c) => (c.slug ?? '').toLowerCase())
-  return !slugs.includes('drink-special')
+  if (slugs.includes('drink-special')) return false
+  const title = stripHtml(ev.title ?? '')
+  if (EVENT_TITLE_RE.test(title)) return true
+  return !PROMO_TITLE_RE.test(title)
 }
 
 /** Tribe categories → our category. The calendar is music-first. */
@@ -184,7 +201,7 @@ async function main() {
     for (const ev of rawEvents) {
       try {
         if (!includeEvent(ev)) {
-          console.log(`  ⛔ Skipping "${stripHtml(ev.title ?? '')}" — drink special, not an event`)
+          console.log(`  ⛔ Skipping "${stripHtml(ev.title ?? '')}" — pricing promo, not an event`)
           skipped++
           continue
         }

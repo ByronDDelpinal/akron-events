@@ -65,6 +65,36 @@ describe('includeEvent', () => {
   it('keeps live music', () => {
     assert.equal(includeEvent(LIVE_MUSIC), true)
   })
+  // Feed dropped categories from promo rows (seen 2026-12-01) — title must catch them.
+  it('skips uncategorised promos by title', () => {
+    for (const title of [
+      'House Wine Wednesday',
+      '1/2 Price Bottles of House Wine',
+      'Half-Price Bottles',
+    ]) {
+      assert.equal(includeEvent({ title, categories: [] }), false, title)
+    }
+  })
+  it('keeps real events whose titles are not promos', () => {
+    assert.equal(includeEvent({ title: 'Live Music &#8211; Steve Howell', categories: [] }), true)
+    assert.equal(includeEvent({ title: 'Trivia Night!', categories: [{ slug: 'event' }] }), true)
+    assert.equal(includeEvent({ title: 'Wine Tasting with Live Music', categories: [] }), true)
+  })
+  it('keeps real events even when the title also mentions a promo', () => {
+    for (const title of [
+      'Happy Hour Live Music: Jon Doe',
+      'Half Price Apps & Live Music',
+      'Half Price Wine Tasting',
+    ]) {
+      assert.equal(includeEvent({ title, categories: [] }), true, title)
+    }
+  })
+  it('category stays authoritative over an event-sounding title', () => {
+    assert.equal(includeEvent({ title: 'Live Music Happy Hour', categories: [{ slug: 'drink-special' }] }), false)
+  })
+  it('keeps an empty entry (no title, no categories)', () => {
+    assert.equal(includeEvent({}), true)
+  })
 })
 
 describe('parseCategory', () => {
