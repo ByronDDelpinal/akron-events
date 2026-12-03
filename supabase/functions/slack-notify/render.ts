@@ -547,6 +547,31 @@ export function renderSignup(sub: SignupSubscriber, resolved: ResolvedNames = EM
   ].join('\n'))
 }
 
+// ── Synthetic QA subscribers ───────────────────────────────────────────
+
+/**
+ * scripts/check-email-flow.js walks signup -> confirm -> one-click
+ * unsubscribe with a throwaway subscriber on every run. Those are real rows
+ * and real `confirmed` transitions, so the Tier 1 triggers fire for them
+ * exactly as they do for a person — which put two messages a day in
+ * #public-new-email-subscribers that no human needed to read, and buried the
+ * real signups the channel exists to announce.
+ *
+ * The address is on the reserved .invalid TLD (RFC 2606), so it can never
+ * belong to a real subscriber and can only have come from the check. The
+ * pattern is anchored at both ends on purpose: a real address that merely
+ * contains "qa-flow-" must still be announced.
+ *
+ * Mirrors QA_SYNTHETIC_EMAIL in ../preferences/index.ts (which suppresses the
+ * operator email for the same subscriber) and QA_PREFIX / QA_DOMAIN in
+ * scripts/check-email-flow.js. Change all three together.
+ */
+const QA_SYNTHETIC_EMAIL = /^qa-flow-[0-9a-f-]+@akronpulse\.invalid$/i
+
+export function isQaSyntheticEmail(email: unknown): boolean {
+  return typeof email === 'string' && QA_SYNTHETIC_EMAIL.test(email)
+}
+
 // ── Confirmed ──────────────────────────────────────────────────────────
 
 /**

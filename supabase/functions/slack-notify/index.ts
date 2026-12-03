@@ -66,6 +66,7 @@ import {
   renderSignup,
   renderConfirmed,
   renderEmbedRequest,
+  isQaSyntheticEmail,
   stringArray,
   type ResolvedNames,
   type Preferences,
@@ -163,7 +164,7 @@ function json(data: unknown, status = 200): Response {
 
 async function settle(
   rowId: number,
-  status: 'sent' | 'failed',
+  status: 'sent' | 'failed' | 'skipped',
   extra: { slack_ts?: string; error?: string; thread_ts?: string },
 ): Promise<void> {
   const { error } = await supabase
@@ -430,6 +431,17 @@ Deno.serve(async (req) => {
           console.error('[slack-notify] subscriber row not found', { id: parsed.id, subErr })
           await settle(rowId, 'failed', { error: 'row not found' })
           return json({ ok: true, skipped: 'row not found' })
+        }
+
+        // The nightly email-flow check (scripts/check-email-flow.js) signs up
+        // and confirms a synthetic subscriber. Both transitions are real, so
+        // both triggers fire; announcing them drowned out real signups. The
+        // ledger row is settled as 'skipped' rather than left 'claimed' so it
+        // stays distinguishable from a request that died mid-flight.
+        if (isQaSyntheticEmail(sub.email)) {
+          await settle(rowId, 'skipped', { error: 'synthetic QA subscriber' })
+          console.log('[slack-notify] skipped synthetic QA subscriber', { dedupe_key: plan.dedupeKey })
+          return json({ ok: true, skipped: 'synthetic QA subscriber' })
         }
 
         if (parsed.event === 'subscriber_confirmed') {

@@ -14,6 +14,7 @@ import {
   renderSignup,
   renderConfirmed,
   renderEmbedRequest,
+  isQaSyntheticEmail,
   describePreferences,
   frequencyNoun,
   lookaheadPhrase,
@@ -207,6 +208,32 @@ Deno.test('renderConfirmed: exact copy, nothing else', () => {
     renderConfirmed('jane@example.com'),
     'jane@example.com has confirmed their subscription!',
   )
+})
+
+// ── 6b. isQaSyntheticEmail — only the email-flow check's own addresses ────
+
+Deno.test('isQaSyntheticEmail: matches the addresses check-email-flow.js mints', () => {
+  // Real addresses lifted from #public-new-email-subscribers.
+  assert(isQaSyntheticEmail('qa-flow-4ddb3585-38e2-44bd-87fd-f022a33926c5@akronpulse.invalid'))
+  assert(isQaSyntheticEmail('qa-flow-87a28835-9761-4fe8-bfa8-d80648933e0a@akronpulse.invalid'))
+  assert(isQaSyntheticEmail('QA-FLOW-87A28835-9761-4FE8-BFA8-D80648933E0A@AKRONPULSE.INVALID'))
+})
+
+Deno.test('isQaSyntheticEmail: never swallows a real subscriber', () => {
+  for (const email of [
+    'jane@example.com',
+    'qa-flow-fan@gmail.com',
+    'qa-flow-87a28835@akronpulse.com',
+    'jane+qa-flow-87a28835@akronpulse.invalid',
+    'qa-flow-87a28835@akronpulse.invalid.example.com',
+    'qa-flow-@akronpulse.invalid',
+    'qa-flow-not-hex!@akronpulse.invalid',
+    '',
+  ]) {
+    assert(!isQaSyntheticEmail(email), `${JSON.stringify(email)} must still be announced`)
+  }
+  assert(!isQaSyntheticEmail(null))
+  assert(!isQaSyntheticEmail(undefined))
 })
 
 // ── 7. describePreferences — literal default object -> "Everything ..." ──
