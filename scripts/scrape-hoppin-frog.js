@@ -78,6 +78,23 @@ const MONTHS = {
 // than removed. Title-scoped (never description) per the shared convention.
 const CANCELLED_RE = /\bcancel?led\b|\bpostponed\b/i
 
+// Product announcements ("X IPA is BACK in 16-oz cans and on Draft!!!") share
+// the /events/ archive with real taproom events but are not events: a beer is
+// on the shelf, nobody is gathering. Title-scoped, mirroring the Wine Mill
+// precedent (commit 19ae9c8, title-scoped promo filter). An event word in the
+// title always wins, so "Beer Release Party … in cans + live music" is kept.
+// "cans" only counts in a packaging context ("back in … cans", "16-oz cans",
+// "cans/crowlers to go"), so "Cans for Kids Food Drive", "Cans & Candles" and
+// "Can Night Every Thursday" are never caught.
+export const PRODUCT_TITLE_RE =
+  /\bback on (?:tap|draft)\b|\bback in\b[^!]*\bcans\b|\b(?:12|16)[- ]?(?:oz|ounce)\b[^!]*\bcans\b|\b(?:cans?|crowlers?|growlers?)\s+to[- ]?go\b/i
+export const EVENT_TITLE_RE = /\b(?:party|tasting|live music|patio music|trivia|bingo|dj|band|concert|celebration|festival|tap takeover|meet the brewer|car show|night|cookout|clambake)\b/i
+
+/** True when a card title reads as a product (packaging/draft) announcement. */
+export function isProductAnnouncement(title = '') {
+  return !EVENT_TITLE_RE.test(title) && PRODUCT_TITLE_RE.test(title)
+}
+
 // ── Category / tag hints ────────────────────────────────────────────────────
 const MUSIC_RE = /\b(live music|patio music|concert|acoustic|\bband\b|\bdj\b|singer|songwriter|open mic|karaoke)\b/i
 const GAMES_RE = /\b(trivia|bingo|game night|euchre|quizzo|pub quiz|quiz night)\b/i
@@ -197,6 +214,16 @@ function firstTime(s = '') {
   return m ? `${m[1]}:${m[2]}${m[3].toLowerCase()}m` : null
 }
 
+/** Split a ui-label into its start ("left") and end ("right") halves. */
+function splitLabel(timeLabel) {
+  return (timeLabel || '').split(/\s+-\s+/, 2)
+}
+
+/** The label's start time token (the one start_at is built from), or null. */
+function startTimeOf(timeLabel) {
+  return firstTime(splitLabel(timeLabel)[0] || '')
+}
+
 /** "YYYY-MM-DD" start date embedded in the event slug, or null. */
 export function dateFromSlug(slug = '') {
   const m = slug.match(/-(\d{4})-(\d{2})-(\d{2})$/)
@@ -212,19 +239,24 @@ export function dateFromSlug(slug = '') {
  * The start time comes from the label's first time token; the end date, when a
  * second month/day appears after the dash, is parsed with the year inferred
  * from slugDate (rolling to the next year only if the end month wraps). If the
- * label carries no time at all, start falls back to a timeless (midnight) date
- * — documented, and rare enough to surface via the contract advisory.
+ * label's start half carries no time, start falls back to noon Eastern on
+ * slugDate (SANCTIONED-DEFAULT-TIME, as in scripts/lib/ics.js) — an invented
+ * time, so buildRow marks that row `time_inferred` (scripts/lib/inferred-time.js:
+ * placeholder note + needs_review on upsert).
  * Pure — exported for tests.
  * @returns {{ start_at: string|null, end_at: string|null }}
  */
 export function parseUiLabelDateTime(timeLabel, slugDate) {
   if (!slugDate) return { start_at: null, end_at: null }
 
-  const label = timeLabel || ''
-  const [leftPart, rightPart] = label.split(/\s+-\s+/, 2)
+  const [, rightPart] = splitLabel(timeLabel)
 
-  const startTime = firstTime(leftPart || '')
-  const start_at  = easternToIso(slugDate, startTime || '')
+  const startTime = startTimeOf(timeLabel)
+  // SANCTIONED-DEFAULT-TIME: no start time in the label, so invent noon
+  // Eastern rather than midnight — feed queries filter `start_at >= now()`, so
+  // a 00:00 row would vanish at 00:00:01 on the day of the event. buildRow
+  // discloses the invented time via `time_inferred`.
+  const start_at  = easternToIso(slugDate, startTime || '12:00:00')
 
   let end_at = null
   if (rightPart) {
@@ -261,6 +293,7 @@ export function parseUiLabelDateTime(timeLabel, slugDate) {
  */
 export function buildRow(card, detail, now = Date.now()) {
   if (CANCELLED_RE.test(card.title || '')) return null   // scratched — drop
+  if (isProductAnnouncement(card.title || '')) return null   // not an event — drop
   const slugDate = dateFromSlug(card.slug)
   const { start_at, end_at } = parseUiLabelDateTime(detail.timeLabel, slugDate)
   if (!start_at) return null
@@ -273,7 +306,7 @@ export function buildRow(card, detail, now = Date.now()) {
   const description = detail.description || null
   const ctx = { title: card.title, description: description || '', eventTypeSlug: card.eventTypeSlug || '' }
 
-  return {
+  const row = {
     title:           card.title,
     description,
     start_at,
@@ -291,6 +324,9 @@ export function buildRow(card, detail, now = Date.now()) {
     status:          'published',
     featured:        false,
   }
+  // No start time in the label → start_at is the noon placeholder.
+  if (!startTimeOf(detail.timeLabel)) row.time_inferred = true
+  return row
 }
 
 // ── Fetch helpers ───────────────────────────────────────────────────────────
@@ -327,7 +363,7 @@ async function main() {
         const detailHtml = await fetchHtml(card.url)
         const detail = parseDetail(detailHtml)
         const row = buildRow(card, detail)
-        if (!row) { console.log(`  – skip (past/undated): ${card.title}`); skipped++; continue }
+        if (!row) { console.log(`  – skip (past/undated/non-event): ${card.title}`); skipped++; continue }
 
         const { data: upserted, error } = await upsertEventSafe(await enrichWithImageDimensions(row))
         if (error) {

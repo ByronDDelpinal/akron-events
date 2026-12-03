@@ -25,6 +25,7 @@ import {
   mapTags,
   mapAgeRestriction,
   buildRow,
+  isProductAnnouncement,
 } from '../scrape-hoppin-frog.js'
 
 /** The America/New_York calendar date (YYYY-MM-DD) for an ISO UTC instant. */
@@ -210,6 +211,7 @@ describe("Hoppin' Frog: buildRow", () => {
     assert.ok(row.description.includes('classic cars'))
     // prefers the detail og:image over the card image
     assert.ok(row.image_url.includes('HF_Car-Show'))
+    assert.ok(!('time_inferred' in row)) // parsed time → key omitted
   })
 
   it('handles a multi-day beer/holiday event', () => {
@@ -219,6 +221,7 @@ describe("Hoppin' Frog: buildRow", () => {
     assert.equal(easternDate(row.start_at), '2026-07-20')
     assert.equal(easternDate(row.end_at), '2026-07-26')
     assert.equal(row.category, 'food') // holiday beers / ale / cocktails
+    assert.ok(!('time_inferred' in row))
   })
 
   it('skips events that ended more than a day ago', () => {
@@ -228,9 +231,12 @@ describe("Hoppin' Frog: buildRow", () => {
 
   it('returns null when the start time cannot be resolved', () => {
     const row = buildRow(car, { timeLabel: null, description: null, imageUrl: null }, now)
-    // No time → still gets a midnight start from the slug date (documented fallback)
-    assert.ok(row) // slug date alone yields a valid (timeless) start
+    // No time → sanctioned noon-ET default on the slug date (never midnight)
+    assert.ok(row) // slug date alone yields a valid start
     assert.equal(easternDate(row.start_at), '2026-07-16')
+    assert.equal(row.start_at, '2026-07-16T16:00:00.000Z') // 12:00 EDT
+    // …and the invented time is disclosed via the shared time_inferred path.
+    assert.equal(row.time_inferred, true)
   })
 
   it('returns null when the slug carries no date', () => {
@@ -253,5 +259,39 @@ describe("Hoppin' Frog: buildRow", () => {
     assert.ok(row.tags.includes('beer-release'))
     assert.equal(row.end_at, null)
     assert.equal(new Date(row.start_at).getUTCHours(), 15) // 11am EDT
+  })
+})
+
+// ── Non-event (product announcement) filter ─────────────────────────────────
+
+describe("Hoppin' Frog: non-event filter", () => {
+  const now = Date.parse('2026-07-10T12:00:00Z')
+
+  it('drops packaging / back-on-tap product announcements', () => {
+    assert.equal(isProductAnnouncement('Killa Vanilla Extraordinary IPA is BACK in 16-ounce cans and on Draft!!!'), true)
+    assert.equal(isProductAnnouncement('Grapefruit Gangster Frog IPA BACK ON TAP and LIMITED 16-oz cans TO-GO!!!'), true)
+    assert.equal(isProductAnnouncement('Frog Ale Crowlers To Go'), true) // "To Go" with a space
+  })
+
+  it('keeps real events, including beer releases and event-worded can titles', () => {
+    for (const title of [
+      'Beer Release: Chasing The Weekend Gose!',
+      'Rauchfraug Smoked Marzen Beer Release!',
+      'Horror Trivia Night',
+      'Vinyl Night + Music Bingo with DJ Fred The Frog',
+      "Rollin' in Peaches Returns!",
+      'Car Show',
+      'Can Night Every Thursday',
+      'Beer Release Party: Killa Vanilla IPA in cans + live music',
+      'Cans for Kids Food Drive',
+      'Cans & Candles',
+    ]) {
+      assert.equal(isProductAnnouncement(title), false, title)
+    }
+  })
+
+  it('buildRow returns null for a product-announcement card even with a timed label', () => {
+    const card = { url: 'https://hoppinfrog.com/event/killa-vanilla-2026-08-01/', slug: 'killa-vanilla-2026-08-01', sourceId: 'killa-vanilla-2026-08-01', eventTypeSlug: 'beer-release', title: 'Killa Vanilla Extraordinary IPA is BACK in 16-ounce cans and on Draft!!!', imageUrl: null }
+    assert.equal(buildRow(card, parseDetail(DETAIL_PEACHES), now), null)
   })
 })
