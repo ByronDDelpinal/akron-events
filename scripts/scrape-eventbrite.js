@@ -760,7 +760,7 @@ export function extractOrganizer(html) {
  * Requires preloadSummitCountyBoundary() to have been awaited at startup.
  */
 function classifyEventLocality(venue, addr) {
-  return classifySummitLocation({ lat: venue.latitude, lng: venue.longitude, city: addr.city })
+  return classifySummitLocation({ lat: venue.latitude, lng: venue.longitude, city: addr.city, zip: addr.postal_code ?? addr.postalCode ?? null })
 }
 function isAkronEvent(ev) {
   // 1. Ticket URL must be on eventbrite.com (not .de/.it/.at/.co.uk/.sg/.ca/.fr)

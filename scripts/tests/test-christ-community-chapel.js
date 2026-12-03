@@ -206,6 +206,18 @@ describe('isPublicEvent — skips internal congregational activity', () => {
 // ── Summit County campus resolution ─────────────────────────────────────────
 
 describe('resolveCampus', () => {
+  it('generic place words in text never resolve to an out-of-county city (2026-12-03)', () => {
+    const cases = [
+      ['Leadership Breakfast', 'Join us at Burton D. Morgan Foundation in Hudson.'],
+      ['Book Club', 'We meet at Madison Smith\'s home near Madison Ave.'],
+      ['Prayer Night', 'Hudson campus, in the Ashland Room.'],
+      ['Choir Concert', 'Doors open at Concord Hall.'],
+    ]
+    for (const [title, desc] of cases) {
+      assert.equal(resolveCampus(title, desc, '').city.toLowerCase(), 'hudson', desc)
+    }
+  })
+
   it('maps Legacy Park mentions to the Legacy Park venue in Hudson', () => {
     const r = resolveCampus("Fall Farmer's Market", 'Join us at Legacy Park for the market.', 'legacy park')
     assert.equal(r.venueName, 'Legacy Park')

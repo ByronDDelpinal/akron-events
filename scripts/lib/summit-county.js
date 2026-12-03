@@ -134,6 +134,50 @@ export const NOT_SUMMIT_COUNTY_CITIES = new Set([
   'newton falls', 'mcdonald', 'mineral ridge', 'howland', 'vienna',
 ])
 
+// Known NON-Summit cities matched ONLY as an exact (normalized) city field by
+// classifySummitLocation(). Kept separate from NOT_SUMMIT_COUNTY_CITIES
+// because several scrapers word-scan free text with that list, and generic
+// names here would gate real Summit events out ("Burton D. Morgan
+// Foundation", "Madison Ave", "Ashland Room", "Concord Hall"). Free-text
+// scanners must NOT use this set. Added 2026-12-03 from the pending_review
+// queue (coord-less venues).
+export const NOT_SUMMIT_COUNTY_CITIES_EXACT = new Set([
+  // Cuyahoga County
+  'woodmere', 'warrensville heights', 'highland hills', 'olmsted',
+  'olmsted township',
+  // Lorain / Erie County
+  'oberlin', 'wakeman', 'vermilion', 'columbia station',
+  // Medina County
+  'valley city',
+  // Wayne / Ashland County
+  'doylestown', 'apple creek', 'ashland',
+  // Stark County
+  'canal fulton', 'north lawrence',
+  // Mahoning County
+  'north lima',
+  // Geauga County
+  'chardon', 'chesterland', 'burton',
+  // Lake / Ashtabula County
+  'madison', 'geneva', 'concord',
+  // Tuscarawas / Belmont / Harrison / Guernsey County
+  'bolivar', 'bridgeport', 'jewett', 'cambridge',
+  // Elsewhere in Ohio (Richland, Seneca, Crawford, Licking, Ottawa)
+  'mansfield', 'tiffin', 'bucyrus', 'granville', 'port clinton',
+])
+
+// First three ZIP digits covering the Akron/Cleveland/Canton region. Every
+// Summit County ZIP (440xx-443xx) falls inside this set, so a well-formed ZIP
+// OUTSIDE it is a confident out-of-county signal for a coord-less venue.
+export const SUMMIT_AREA_ZIP3 = new Set(['440', '441', '442', '443', '446', '447'])
+
+const ZIP_RE = /^\d{5}(-\d{4})?$/
+
+// Whole-word postal abbreviations expanded before list lookup.
+const CITY_ABBREVIATIONS = {
+  hts: 'heights', hgts: 'heights', hghts: 'heights',
+  ctr: 'center', twp: 'township', warrensvl: 'warrensville',
+}
+
 // Allowlisted cities whose postal area straddles the county line (see the
 // SUMMIT_COUNTY_CITIES note). A city-only 'in' for one of these is a guess,
 // so a source that has no coordinate can downgrade it to 'unknown' (review).
@@ -142,9 +186,25 @@ export const COUNTY_LINE_CITIES = new Set(['mogadore', 'uniontown'])
 // NOTE: 'uniontown' straddles the county line and is deliberately in the
 // ALLOWLIST (see SUMMIT_COUNTY_CITIES above), so it must never appear here.
 
-/** Strip a trailing "Township"/"Twp." so 'coventry township' ≡ 'coventry'. */
+/**
+ * Lowercase, turn periods into spaces, collapse whitespace and expand postal
+ * abbreviations ('Boston Hts.' → 'boston heights', 'Coventry Twp' →
+ * 'coventry township'). Used for the full-name lookup.
+ */
+function expandCity(city) {
+  return String(city ?? '')
+    .toLowerCase()
+    .replace(/\./g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((w) => CITY_ABBREVIATIONS[w] ?? w)
+    .join(' ')
+}
+
+/** expandCity() plus strip a trailing "township" so 'coventry township' ≡ 'coventry'. */
 function normalizeCity(city) {
-  return String(city ?? '').toLowerCase().trim().replace(/\s+(township|twp\.?)$/i, '')
+  return expandCity(city).replace(/\s+township$/, '')
 }
 
 /**
@@ -162,18 +222,34 @@ function normalizeCity(city) {
  *
  * Coords are only trusted when genuinely present (Number(null) is 0 —
  * finite!) and not the (0,0) placeholder some feeds emit.
+ *
+ * ZIP rule (coord-less only): a well-formed ZIP (12345 or 12345-6789) whose
+ * first three digits are not in SUMMIT_AREA_ZIP3 turns 'unknown' into 'out'.
+ * It only ever upgrades unknown→out — a city-list 'in' always wins, and
+ * every Summit County ZIP is within the set, so it cannot reject a Summit
+ * venue. Malformed or missing ZIPs are ignored.
  */
-export function classifySummitLocation({ lat, lng, city } = {}) {
+export function classifySummitLocation({ lat, lng, city, zip } = {}) {
   const hasCoords = lat != null && lat !== '' && lng != null && lng !== ''
   const la = Number(lat), ln = Number(lng)
   if (hasCoords && Number.isFinite(la) && Number.isFinite(ln) && (la !== 0 || ln !== 0)) {
     return pointInSummitCounty(la, ln) ? 'in' : 'out'
   }
-  const c = String(city ?? '').toLowerCase().trim()
+  const cityResult = classifyCity(city)
+  if (cityResult === 'in') return 'in'
+  const z = String(zip ?? '').trim()
+  if (ZIP_RE.test(z) && !SUMMIT_AREA_ZIP3.has(z.slice(0, 3))) return 'out'
+  return cityResult
+}
+
+/** City-name half of classifySummitLocation (no coords, no ZIP). */
+function classifyCity(city) {
+  const c = expandCity(city)
   if (!c) return 'unknown'
   const base = normalizeCity(c)
   if (SUMMIT_COUNTY_CITIES.has(c) || SUMMIT_COUNTY_CITIES.has(base)) return 'in'
   if (NOT_SUMMIT_COUNTY_CITIES.has(c) || NOT_SUMMIT_COUNTY_CITIES.has(base)) return 'out'
+  if (NOT_SUMMIT_COUNTY_CITIES_EXACT.has(c) || NOT_SUMMIT_COUNTY_CITIES_EXACT.has(base)) return 'out'
   return 'unknown'
 }
 

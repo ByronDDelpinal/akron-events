@@ -383,3 +383,12 @@ describe('attribution: SCP self-credit guard (aggregator may never credit itself
     assert.equal(isAggregatorSelfOrgName('Bologna Insurance Agency, Inc.'), false)
   })
 })
+
+describe('parseCity — generic place words are not out-of-county cities (2026-12-03)', () => {
+  it('street, foundation, room and hall names fall through to the real city', () => {
+    assert.equal(parseCity('123 Madison Ave, Akron'), 'akron')
+    assert.equal(parseCity('Burton D. Morgan Foundation, Hudson'), 'hudson')
+    assert.equal(parseCity('Ashland Room, Hudson campus'), 'hudson')
+    assert.equal(parseCity('Concord Hall, Akron'), 'akron')
+  })
+})

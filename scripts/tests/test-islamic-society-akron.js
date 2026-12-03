@@ -115,8 +115,8 @@ describe('Summit gate over resolved venues', () => {
   it('mosque + Ledges (Peninsula) are in-county; Columbia Station is not', () => {
     assert.equal(classifySummitLocation({ city: resolveVenue(MOSQUE_TRIBE_VENUE).city }), 'in')
     assert.equal(classifySummitLocation({ city: resolveVenue(LEDGES_TRIBE_VENUE).city }), 'in')
-    // Columbia Station (Lorain County) is unrecognized → 'unknown' → pending_review.
-    assert.equal(classifySummitLocation({ city: resolveVenue(OUT_OF_COUNTY_VENUE).city }), 'unknown')
+    // Columbia Station (Lorain County) is on the non-Summit blocklist (2026-12-03) → 'out'.
+    assert.equal(classifySummitLocation({ city: resolveVenue(OUT_OF_COUNTY_VENUE).city }), 'out')
   })
 })
 

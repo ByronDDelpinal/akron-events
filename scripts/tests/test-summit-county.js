@@ -22,6 +22,8 @@ import {
   isSummitCountyLocation,
   SUMMIT_COUNTY_CITIES,
   NOT_SUMMIT_COUNTY_CITIES,
+  NOT_SUMMIT_COUNTY_CITIES_EXACT,
+  SUMMIT_AREA_ZIP3,
 } from '../lib/summit-county.js'
 
 await preloadSummitCountyBoundary()
@@ -112,5 +114,77 @@ describe('allowlist / blocklist hygiene', () => {
   it('Uniontown (straddles the county line) stays on the allowlist only', () => {
     assert.equal(SUMMIT_COUNTY_CITIES.has('uniontown'), true)
     assert.equal(NOT_SUMMIT_COUNTY_CITIES.has('uniontown'), false)
+  })
+})
+
+describe('classifySummitLocation — abbreviations + 2026-12-03 blocklist additions', () => {
+  it("newly blocklisted / abbreviated non-Summit cities → 'out' with no zip", () => {
+    for (const city of ['North Lima', 'Oberlin', 'Ashland', 'Bridgeport', 'Woodmere', 'Broadview hts', 'WARRENSVL HTS']) {
+      assert.equal(classifySummitLocation({ city }), 'out', city)
+    }
+  })
+
+  it("abbreviated Summit places → 'in'", () => {
+    assert.equal(classifySummitLocation({ city: 'Boston Hts' }), 'in')
+    assert.equal(classifySummitLocation({ city: 'Boston Hts.' }), 'in')
+    assert.equal(classifySummitLocation({ city: 'Coventry Twp' }), 'in')
+    assert.equal(classifySummitLocation({ city: 'Northfield Ctr' }), 'in')
+  })
+
+  it("unrecognized / misspelled cities stay 'unknown'", () => {
+    for (const input of [{ city: '' }, { city: 'Akrn' }, { city: 'Cuyahoga Fals' }, { city: 'Springfield' }, {}]) {
+      assert.equal(classifySummitLocation(input), 'unknown', JSON.stringify(input))
+    }
+  })
+
+  it("every allowlist entry → 'in'; every blocklist entry → 'out'", () => {
+    for (const city of SUMMIT_COUNTY_CITIES) assert.equal(classifySummitLocation({ city }), 'in', city)
+    for (const city of NOT_SUMMIT_COUNTY_CITIES) assert.equal(classifySummitLocation({ city }), 'out', city)
+    for (const city of NOT_SUMMIT_COUNTY_CITIES_EXACT) assert.equal(classifySummitLocation({ city }), 'out', city)
+  })
+
+  it('exact-only set never overlaps the allowlist or the free-text blocklist', () => {
+    for (const city of NOT_SUMMIT_COUNTY_CITIES_EXACT) {
+      assert.equal(SUMMIT_COUNTY_CITIES.has(city), false, `${city} is also on the allowlist`)
+      assert.equal(NOT_SUMMIT_COUNTY_CITIES.has(city), false, `${city} is on both blocklists`)
+    }
+  })
+
+  it('generic exact-only names stay off the free-text-scanned NOT_SUMMIT_COUNTY_CITIES', () => {
+    // fair-housing-akron, bath-richfield-kiwanis and workz word-scan free text
+    // with NOT_SUMMIT_COUNTY_CITIES; their scanners aren't exported, so guard here.
+    for (const name of ['burton', 'madison', 'ashland', 'concord', 'geneva', 'bridgeport']) {
+      assert.equal(NOT_SUMMIT_COUNTY_CITIES.has(name), false, name)
+      assert.equal(NOT_SUMMIT_COUNTY_CITIES_EXACT.has(name), true, name)
+    }
+  })
+})
+
+describe('classifySummitLocation — ZIP fallback (unknown → out only)', () => {
+  it('SUMMIT_AREA_ZIP3 covers the Akron/Cleveland/Canton prefixes', () => {
+    assert.deepEqual([...SUMMIT_AREA_ZIP3].sort(), ['440', '441', '442', '443', '446', '447'])
+  })
+
+  it("unknown city + out-of-area ZIP → 'out'", () => {
+    assert.equal(classifySummitLocation({ city: 'Smallville', zip: '43912' }), 'out')
+    assert.equal(classifySummitLocation({ city: 'Smallville', zip: '43912-1234' }), 'out')
+  })
+
+  it("unknown city + in-area ZIP stays 'unknown'", () => {
+    assert.equal(classifySummitLocation({ city: 'Smallville', zip: '44614' }), 'unknown')
+  })
+
+  it("allowlisted city wins over an out-of-area ZIP", () => {
+    assert.equal(classifySummitLocation({ city: 'Akron', zip: '95113' }), 'in')
+  })
+
+  it('malformed ZIPs are ignored', () => {
+    for (const zip of ['abc', '4431', '443120', '']) {
+      assert.equal(classifySummitLocation({ city: 'Smallville', zip }), 'unknown', zip)
+    }
+  })
+
+  it('coordinates still win over the ZIP', () => {
+    assert.equal(classifySummitLocation({ lat: 41.0814, lng: -81.5190, zip: '95113' }), 'in')
   })
 })
