@@ -14,8 +14,10 @@
  * Friday/Saturday weekend runs surface as distinct events.
  *
  * Strategy:
- *   1. Render /events with Puppeteer, wait for the hydrated `/events/<slug>`
- *      anchors, and harvest the slug list.
+ *   1. Ask Seat Engine's public GraphQL API (the same `eventsList` query the
+ *      listing page hydrates from) for the slug list + showtimes. If the API
+ *      throws or returns 0 slugs, fall back to rendering /events with
+ *      Puppeteer and harvesting the hydrated `/events/<slug>` anchors.
  *   2. For each slug render the detail page and extract title / description
  *      / image / price / showtimes via in-page DOM inspection.
  *   3. Emit one row per showtime (multi-show weekend headliners fan out).
@@ -49,12 +51,29 @@ import {
   easternToIso,
 } from './lib/normalize.js'
 import { withBrowser, newConfiguredPage } from './lib/puppeteer.js'
+import { fetchWithRetry } from './lib/http.js'
 
 const SOURCE_KEY   = 'killbox_comedy'
 const BASE_URL     = 'https://www.thekillboxcomedyclub.com'
 const LISTING_URL  = `${BASE_URL}/events`
 const NAV_TIMEOUT  = 30_000
 const HYDRATE_WAIT = 1_800   // ms — Seat Engine hydrates anchors after first paint
+
+// Seat Engine public GraphQL endpoint + this venue's uuid. The /events listing
+// is client-rendered from this exact query, so asking it directly removes the
+// hydrate-wait dependency that zeroed the 2026-12-04 run. No storefront token
+// or cart id is needed (or sent) for this read-only query.
+const SE_API_URL     = 'https://services.seatengine.com/api/v3/public'
+const VENUE_UUID     = '177514d4-26b2-4714-8312-ad2b55e329e1'
+const API_WINDOW_DAYS = 90
+const EVENTS_LIST_QUERY = `query EventsList($venueUuid: UUID4!, $startDate: String, $endDate: String) {
+  eventsList(venueUuid: $venueUuid, startDate: $startDate, endDate: $endDate) {
+    events { uuid name page { path } shows { start_date_time cancelled_at status sold_out } }
+  }
+}`
+// Same single-segment filter the DOM harvest uses, so source_ids don't churn.
+const SLUG_PATH_RE = /^\/events\/([A-Za-z0-9_-]+)$/
+const MONTH_ABBR = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 // KillBox lists ~35–36 shows every night; a zero-event scrape has never been a
 // legitimate state for this source. Flip to `true` (and say why) only if the
@@ -109,6 +128,94 @@ const ORG_INFO = {
 const MONTH_MAP = {
   Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6,
   Jul: 7, Aug: 8, Sep: 9, Sept: 9, Oct: 10, Nov: 11, Dec: 12,
+}
+
+// ── Listing via Seat Engine API ───────────────────────────────────────────
+
+/** Today's date in America/New_York as 'YYYY-MM-DD', plus `days` later. */
+function easternDateWindow(days, now = new Date()) {
+  const today = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(now)
+  const [y, m, d] = today.split('-').map(Number)
+  const end = new Date(Date.UTC(y, m - 1, d + days))
+  const pad = (n) => String(n).padStart(2, '0')
+  return { startDate: today, endDate: `${end.getUTCFullYear()}-${pad(end.getUTCMonth() + 1)}-${pad(end.getUTCDate())}` }
+}
+
+/**
+ * Convert a Seat Engine `start_date_time` (naive UTC, e.g. '2026-12-06T01:00:00')
+ * to the Eastern wall-clock showtime shape the detail-page parser emits
+ * ({ year, month, day, hour (12h), minute, meridiem }), so the downstream
+ * start_at and source_id are built exactly as before. Pure; null when invalid.
+ */
+export function apiShowToShowtime(startDateTime) {
+  if (typeof startDateTime !== 'string' || !startDateTime.trim()) return null
+  const naive = startDateTime.trim().replace(/(Z|[+-]\d{2}:?\d{2})$/, '')
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(naive)) return null
+  const instant = new Date(`${naive}Z`)
+  if (Number.isNaN(instant.getTime())) return null
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', hour12: false,
+  }).formatToParts(instant)
+  const get = (t) => parseInt(parts.find((p) => p.type === t)?.value ?? '', 10)
+  const h24 = get('hour') % 24
+  return {
+    year:     get('year'),
+    month:    MONTH_ABBR[get('month') - 1],
+    day:      get('day'),
+    hour:     h24 % 12 === 0 ? 12 : h24 % 12,
+    minute:   get('minute'),
+    meridiem: h24 >= 12 ? 'PM' : 'AM',
+  }
+}
+
+/**
+ * Parse an EventsList GraphQL response into `{ slugs, showtimesBySlug,
+ * droppedShows }`. Pure. Nested page paths are skipped (same filter as the
+ * DOM harvest); shows that are cancelled, not UPCOMING, or have no usable
+ * time are dropped, and a slug with no remaining shows is omitted entirely.
+ */
+export function parseEventsListResponse(json) {
+  const events = json?.data?.eventsList?.events
+  const showtimesBySlug = {}
+  let droppedShows = 0
+  if (!Array.isArray(events)) return { slugs: [], showtimesBySlug, droppedShows }
+  for (const ev of events) {
+    const m = typeof ev?.page?.path === 'string' ? ev.page.path.match(SLUG_PATH_RE) : null
+    if (!m) continue
+    for (const show of Array.isArray(ev.shows) ? ev.shows : []) {
+      const st = (show?.cancelled_at || show?.status !== 'UPCOMING')
+        ? null
+        : apiShowToShowtime(show.start_date_time)
+      if (!st) { droppedShows++; continue }
+      ;(showtimesBySlug[m[1]] ??= []).push(st)
+    }
+  }
+  return { slugs: Object.keys(showtimesBySlug), showtimesBySlug, droppedShows }
+}
+
+/** POST the EventsList query for today..today+90d. Throws on non-ok or GraphQL errors. */
+export async function fetchListingViaApi({ fetchImpl, sleep, now } = {}) {
+  const res = await fetchWithRetry(SE_API_URL, {
+    method:    'POST',
+    retries:   3,
+    timeoutMs: 20_000,
+    headers:   { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body:      JSON.stringify({
+      query: EVENTS_LIST_QUERY,
+      variables: { venueUuid: VENUE_UUID, ...easternDateWindow(API_WINDOW_DAYS, now) },
+    }),
+    ...(fetchImpl ? { fetchImpl } : {}),
+    ...(sleep ? { sleep } : {}),
+  })
+  if (!res.ok) throw new Error(`Seat Engine API HTTP ${res.status}`)
+  const json = await res.json()
+  if (Array.isArray(json?.errors) && json.errors.length > 0) {
+    throw new Error(`Seat Engine API GraphQL error: ${json.errors.map((e) => e?.message).join('; ')}`)
+  }
+  return json
 }
 
 // ── Page fetch via Puppeteer ──────────────────────────────────────────────
@@ -291,8 +398,8 @@ function inferYear(monthName, day) {
 }
 
 /** Convert {month, day, hour, minute, meridiem} → ISO UTC string. */
-function showtimeToIso({ month, day, hour, minute, meridiem }) {
-  const year = inferYear(month, day)
+function showtimeToIso({ year: knownYear, month, day, hour, minute, meridiem }) {
+  const year = knownYear ?? inferYear(month, day)
   if (!year) return null
   const m = MONTH_MAP[month]
   let h = hour % 12
@@ -302,6 +409,16 @@ function showtimeToIso({ month, day, hour, minute, meridiem }) {
   const hh = String(h).padStart(2, '0')
   const min = String(minute).padStart(2, '0')
   return easternToIso(`${year}-${mm}-${dd} ${hh}:${min}:00`)
+}
+
+/**
+ * `<slug>-YYYYMMDD-HHMM`. HH is the 12-hour clock hour exactly as the detail
+ * page prints it (an 8:00 PM show keys as -0800) and YYYY comes from start_at;
+ * both are long-standing quirks kept verbatim so existing rows' keys match.
+ */
+export function buildSourceId(slug, st, startAt) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${slug}-${startAt.slice(0, 4)}${pad(MONTH_MAP[st.month])}${pad(st.day)}-${pad(st.hour)}${pad(st.minute)}`
 }
 
 // ── Category & tags ───────────────────────────────────────────────────────
@@ -342,8 +459,7 @@ async function processEvents(detailRows, venueId, organizerId) {
           continue
         }
 
-        const yyyy = startAt.slice(0, 4)
-        const sourceId = `${slug}-${yyyy}${String(MONTH_MAP[st.month]).padStart(2,'0')}${String(st.day).padStart(2,'0')}-${String(st.hour).padStart(2,'0')}${String(st.minute).padStart(2,'0')}`
+        const sourceId = buildSourceId(slug, st, startAt)
 
         const row = {
           title:           cleanTitle,
@@ -407,9 +523,11 @@ async function processEvents(detailRows, venueId, organizerId) {
  * @param {number}  [config.slugsFound]      `/events/<slug>` anchors harvested
  * @param {number}  [config.detailFailures]  detail pages that failed to fetch
  * @param {boolean} [config.hydrateTimedOut] listing hydrate wait timed out
+ * @param {string}  [config.apiError]        Seat Engine API failure, if any
+ * @param {'api'|'dom'} [config.listingSource] which listing path produced the slugs
  * @returns {{status: 'success'|'error', errorMessage: string|null, reason: string}}
  */
-export function emptyListingOutcome({ allowEmptyFeed, slugsFound, detailFailures, hydrateTimedOut } = {}) {
+export function emptyListingOutcome({ allowEmptyFeed, slugsFound, detailFailures, hydrateTimedOut, apiError, listingSource } = {}) {
   if (allowEmptyFeed === true) {
     return {
       status: 'success',
@@ -431,6 +549,8 @@ export function emptyListingOutcome({ allowEmptyFeed, slugsFound, detailFailures
     // count if the tally wasn't passed.
     msg = `${slugs} slugs found but all ${failures > 0 ? failures : slugs} detail pages failed to fetch`
   }
+  if (listingSource === 'api' || listingSource === 'dom') msg += ` [listing: ${listingSource}]`
+  if (typeof apiError === 'string' && apiError) msg += ` [api: ${apiError}]`
   return { status: 'error', errorMessage: msg, reason: msg }
 }
 
@@ -445,24 +565,46 @@ async function main() {
     const organizerId = await ensureOrganization(ORG_INFO.name, ORG_INFO.details)
     if (venueId && organizerId) await linkOrganizationVenue(organizerId, venueId)
 
-    const { detailRows, slugsFound, detailFailures, hydrateTimedOut } = await withBrowser(async (browser) => {
-      console.log(`\n🔍  Fetching listing: ${LISTING_URL}`)
-      const { slugs, hydrateTimedOut } = await harvestSlugs(browser)
-      if (hydrateTimedOut) console.warn(`  ⚠ Listing hydrate wait timed out after ${NAV_TIMEOUT / 1000}s`)
-      console.log(`  Found ${slugs.length} event slugs`)
+    const { detailRows, slugsFound, detailFailures, hydrateTimedOut, apiError, listingSource } = await withBrowser(async (browser) => {
+      let slugs = []
+      let showtimesBySlug = {}
+      let hydrateTimedOut = false
+      let apiError = null
+      let listingSource = 'api'
+      console.log(`\n🔍  Fetching listing via Seat Engine API: ${SE_API_URL}`)
+      try {
+        const parsed = parseEventsListResponse(await fetchListingViaApi())
+        slugs = parsed.slugs
+        showtimesBySlug = parsed.showtimesBySlug
+        if (parsed.droppedShows) console.log(`  Dropped ${parsed.droppedShows} cancelled/past/untimed shows`)
+        if (slugs.length === 0) apiError = 'API returned 0 upcoming event slugs'
+      } catch (err) {
+        apiError = err.message
+      }
+      if (slugs.length === 0) {
+        console.warn(`  ⚠ API listing unusable (${apiError}) — falling back to DOM: ${LISTING_URL}`)
+        listingSource = 'dom'
+        showtimesBySlug = {}
+        ;({ slugs, hydrateTimedOut } = await harvestSlugs(browser))
+        if (hydrateTimedOut) console.warn(`  ⚠ Listing hydrate wait timed out after ${NAV_TIMEOUT / 1000}s`)
+      }
+      console.log(`  Found ${slugs.length} event slugs (listing: ${listingSource})`)
 
       const rows = []
       let failures = 0
       for (const slug of slugs) {
         try {
           const data = await fetchDetailPage(browser, slug)
+          // API showtimes carry the real year and drop cancelled shows; the
+          // detail page still supplies title/description/image/price.
+          if (data && showtimesBySlug[slug]) data.showtimes = showtimesBySlug[slug]
           rows.push({ slug, data })
         } catch (err) {
           failures++
           console.warn(`  ⚠ Failed to fetch ${slug}: ${err.message}`)
         }
       }
-      return { detailRows: rows, slugsFound: slugs.length, detailFailures: failures, hydrateTimedOut }
+      return { detailRows: rows, slugsFound: slugs.length, detailFailures: failures, hydrateTimedOut, apiError, listingSource }
     })
 
     if (detailRows.length === 0) {
@@ -471,6 +613,8 @@ async function main() {
         slugsFound,
         detailFailures,
         hydrateTimedOut,
+        apiError,
+        listingSource,
       })
       await logUpsertResult(SOURCE_KEY, 0, 0, 0, {
         status:       outcome.status,
