@@ -1017,6 +1017,27 @@ const VIRTUAL_MARKERS = new Set([
   'livestream', 'tbd', 'tba',
 ])
 
+/**
+ * The genuinely-online subset of VIRTUAL_MARKERS (everything except the
+ * unannounced placeholders 'tbd' / 'tba', which mean "location not known yet",
+ * not "held online").
+ */
+const ONLINE_VENUE_MARKERS = new Set(
+  [...VIRTUAL_MARKERS].filter((m) => m !== 'tbd' && m !== 'tba'),
+)
+
+/**
+ * Is this venue NAME a bare online-event marker ("Virtual", "Online Event",
+ * "Zoom")? Exact match on the entity-decoded, lowercased, whitespace-collapsed
+ * name, so "Virtual Reality Arcade" and "TBD" are false. Pure + exported for
+ * scrapers that map a feed's venue string to event_attendance_mode.
+ */
+export function isVirtualVenueName(name) {
+  if (!name || typeof name !== 'string') return false
+  const key = decodeEntities(name).toLowerCase().replace(/\s+/g, ' ').trim()
+  return ONLINE_VENUE_MARKERS.has(key)
+}
+
 // Bare date-words that leak out of event text as a venue name (family 5a).
 const DATE_WORDS = new Set(['opens', 'through', 'begins', 'starts', 'ends', 'until', 'closes'])
 
@@ -2676,12 +2697,33 @@ export async function linkEventVenue(eventId, venueId) {
  *
  * Delegates to linkEventVenue for the actual link, so the needs_review
  * geo-gap check above applies here too — no separate wiring needed.
+ *
+ * Admin venue lock: if the event's manual_overrides has a `venues` (or legacy
+ * `venue`) key, an admin has corrected the venue by hand, so this is a no-op —
+ * no delete AND no link. Same key-presence convention as the attribution lock
+ * in linkEventOrganization. The read goes through eventOverridesById, whose
+ * cache _stripOverriddenFields seeds on every upsert, so the nightly path pays
+ * zero extra queries. The fast path above it (already the only venue) never
+ * reads overrides at all, because it can neither delete nor add a link.
+ *
+ * A null/empty eventId or venueId is a no-op (never deletes links).
  */
 export async function setEventVenue(eventId, venueId) {
   if (!eventId || !venueId) return
   // Already the event's only venue according to this run's snapshot.
   const links = _knownEventLinks.get(eventId)
   if (links && links.venues.size === 1 && links.venues.has(venueId)) {
+    await linkEventVenue(eventId, venueId)
+    return
+  }
+  const ov = await eventOverridesById(eventId)
+  if (ov && ('venue' in ov || 'venues' in ov)) {
+    console.log(`  ⤷ Venue locked by admin — leaving venue links on ${eventId} alone`)
+    return
+  }
+  // No venue links yet per this run's snapshot (e.g. a just-inserted event):
+  // nothing to clean up, so skip the DELETE round-trip.
+  if (links && links.venues.size === 0) {
     await linkEventVenue(eventId, venueId)
     return
   }

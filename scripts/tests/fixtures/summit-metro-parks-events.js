@@ -463,6 +463,33 @@ export const ALL_DAY_MULTI_DAY = {
   venue: null,
 }
 
+// ── Online program whose Tribe venue is the "Virtual" placeholder ──────────────
+export const VIRTUAL_VENUE = {
+  id: 1016,
+  title: 'Winter Birding Webinar',
+  description: 'Learn to identify winter birds from home.',
+  utc_start_date: '2026-12-10 23:00:00',
+  utc_end_date: '2026-12-11 00:00:00',
+  featured: false,
+  cost: 'Free',
+  cost_details: { values: [] },
+  categories: [{ id: 3, name: 'Nature', slug: 'nature' }],
+  tags: [],
+  image: null,
+  url: 'https://www.summitmetroparks.org/winter-birding-webinar',
+  website: 'https://www.summitmetroparks.org',
+  venue: {
+    venue: 'Virtual',
+    address: null,
+    city: null,
+    stateprovince: null,
+    zip: null,
+    geo_lat: null,
+    geo_lng: null,
+    website: null,
+  },
+}
+
 // Array of all fixtures for batch testing
 export const ALL_FIXTURES = [
   COMPLETE_EVENT,
@@ -480,4 +507,5 @@ export const ALL_FIXTURES = [
   SPORTS_EVENT,
   EDUCATION_EVENT,
   ALL_DAY_MULTI_DAY,
+  VIRTUAL_VENUE,
 ]

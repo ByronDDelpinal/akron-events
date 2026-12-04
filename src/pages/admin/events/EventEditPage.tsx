@@ -8,7 +8,7 @@ import { toDatetimeLocalValue, fromDatetimeLocalValue } from '@/lib/datetimeLoca
 import DateTimeField from '@/components/DateTimeField'
 import { deriveEndForStart } from '@/lib/eventTimes'
 import { useFormState } from '@/lib/admin/useFormState'
-import { useOverrides } from '@/lib/admin/useOverrides'
+import { useOverrides, venueLinksChanged, withVenueLock } from '@/lib/admin/useOverrides'
 import {
   FormField, FormFieldRow, FormInput, FormSelect, FormTextarea,
   ChipSelector, EntityMultiSelect, OverrideLockDisplay,
@@ -137,6 +137,10 @@ function EventForm({
 }: EventFormProps) {
   const { form, setField: rawSetField } = useFormState(seed)
   const { overrides, toggleOverride, pin } = useOverrides(seed.manual_overrides)
+  // Venue ids as loaded, frozen for the form's lifetime: a save that changes
+  // the set pins manual_overrides.venues so setEventVenue won't undo it.
+  const [originalVenueIds] = useState<string[]>(() =>
+    ((seed.event_venues ?? []) as Row[]).map((ev) => ev.venue_id ?? ev.venue?.id).filter(Boolean))
 
   const setField = useCallback<typeof rawSetField>((key, val) => {
     rawSetField(key, val)
@@ -146,6 +150,12 @@ function EventForm({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
+
+    // pin() is async React state, so stamp the venue lock into the value
+    // being saved directly, and pin() too so the lock display stays in sync.
+    const venuesChanged = venueLinksChanged(originalVenueIds, linkedVenueIds)
+    const savedOverrides = venuesChanged ? withVenueLock(overrides) : overrides
+    if (venuesChanged) pin('venues')
 
     const eventFields = {
       title:           form.title,
@@ -161,7 +171,7 @@ function EventForm({
       image_url:       form.image_url ?? null,
       featured:        form.featured ?? false,
       is_family:       form.is_family ?? false,
-      manual_overrides: overrides,
+      manual_overrides: savedOverrides,
     }
 
     let id: string | undefined = eventId

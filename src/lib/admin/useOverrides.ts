@@ -64,6 +64,31 @@ export function withStatusLock(existing: unknown, at: string = new Date().toISOS
 }
 
 /**
+ * Did the admin change the event's linked venue SET? Order- and
+ * duplicate-insensitive, so re-selecting the same venues is not a change.
+ */
+export function venueLinksChanged(original: readonly string[], current: readonly string[]): boolean {
+  const a = new Set(original)
+  const b = new Set(current)
+  if (a.size !== b.size) return true
+  for (const id of a) if (!b.has(id)) return true
+  return false
+}
+
+/**
+ * Build the manual_overrides value that pins a human VENUE correction.
+ * setEventVenue (scripts/lib/normalize.js) replaces an event's venue links
+ * unless `venues` (or legacy `venue`) is PRESENT in manual_overrides, so an
+ * admin venue edit must stamp that key or the next scrape deletes it. Same
+ * idempotent semantics as the form's `pin`: an existing lock keeps its
+ * timestamp; every other lock is preserved (normalized).
+ */
+export function withVenueLock(existing: unknown, at: string = new Date().toISOString()): Overrides {
+  const prev = normalizeOverrides(existing)
+  return prev.venues ? prev : { ...prev, venues: { at } }
+}
+
+/**
  * Manages manual_overrides state for scraper-safe admin edits.
  * Accepts the raw JSON column value; state is always canonical.
  */

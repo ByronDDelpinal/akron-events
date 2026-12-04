@@ -17,9 +17,9 @@ import 'dotenv/config'
 
 import {
   logUpsertResult, logScraperError, stripHtml, enrichWithImageDimensions, upsertEventSafe,
-  linkEventVenue, linkEventOrganization, ensureVenue, linkOrganizationVenue,
+  setEventVenue, linkEventOrganization, ensureVenue, linkOrganizationVenue,
   parseCostFromTribe, parseTagsFromTribe, ensureOrganization,
-  easternTodayIso,
+  easternTodayIso, isVirtualVenueName,
 } from './lib/normalize.js'
 import { fetchTribeEvents, resolveTribeTimes } from './lib/tribe-events.js'
 
@@ -79,6 +79,10 @@ async function ensureEventVenue(tribeVenue, orgVenueId, organizerId) {
 
   const name = tribeVenue.venue.trim()
   if (!name) return orgVenueId
+  // "Virtual" / "Online" programs: ensureVenue refuses to mint these names
+  // anyway; link the SMP HQ venue so the event is never venue-less. buildRow
+  // marks the row event_attendance_mode 'online'.
+  if (isVirtualVenueName(name)) return orgVenueId
   if (venueCache.has(name)) return venueCache.get(name)
 
   // Use API-provided venue details only — no org-specific fallbacks
@@ -151,6 +155,7 @@ export function buildRow(ev) {
     source:          'summit_metro_parks',
     source_id:       String(ev.id),
     status:          'published',
+    event_attendance_mode: isVirtualVenueName(ev.venue?.venue) ? 'online' : 'offline',
     // NEVER machine-set `featured`. It's a human-only editorial call made
     // in the admin UI; a source flagging its own event says nothing about
     // whether it deserves the digest hero slot. (Was `ev.featured ?? false`.)
@@ -177,7 +182,9 @@ async function processEvents(rawEvents, orgVenueId, organizerId) {
         console.warn(`  ⚠ Upsert failed for "${row.title}":`, error.message)
         skipped++
       } else {
-        await linkEventVenue(upserted.id, venueId)
+        // setEventVenue (not linkEventVenue): replaces a stale link when the
+        // program's venue changes, and honours an admin venue lock.
+        await setEventVenue(upserted.id, venueId)
         await linkEventOrganization(upserted.id, organizerId)
         inserted++
       }

@@ -52,7 +52,7 @@ import {
   decodeEntities,
   enrichWithImageDimensions,
   upsertEventSafe,
-  linkEventVenue,
+  setEventVenue,
   linkEventOrganization,
   ensureVenue,
   ensureOrganization,
@@ -1484,7 +1484,7 @@ async function enrichWithDetails(rawEvents, cookie) {
  *
  * Eventbrite often gives a bare street address as the venue name
  * (e.g. "2535 Romig Rd"). ensureVenue refuses to mint a venue from an
- * address-like name and returns null; linkEventVenue then no-ops, so the
+ * address-like name and returns null; setEventVenue then no-ops, so the
  * event would otherwise publish with no venue at all. Routing it to the
  * review queue lets an admin attach the right venue first.
  *
@@ -1562,7 +1562,10 @@ async function processEvents(rawEvents) {
         console.warn(`  ⚠ Upsert failed "${ev.name?.text ?? ev.name}":`, error.message)
         skipped++
       } else {
-        await linkEventVenue(upserted.id, venueId)
+        // Replaces a stale venue link. A null venueId (unresolved venue, row
+        // held as pending_review above) deliberately keeps any existing link:
+        // a transient resolve miss must not strip a known-good venue.
+        await setEventVenue(upserted.id, venueId)
         await linkEventOrganization(upserted.id, organizerId)
         if (isNew) inserted++
         else updated++

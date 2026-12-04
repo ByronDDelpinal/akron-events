@@ -31,7 +31,7 @@ import assert from 'node:assert/strict'
 process.env.VITE_SUPABASE_URL         = process.env.VITE_SUPABASE_URL         || 'https://dummy.supabase.co'
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'dummy-key'
 
-const { linkEventVenue, setEventVenue, _resetVenueGeoCache } = await import('../lib/normalize.js')
+const { linkEventVenue, setEventVenue, _resetVenueGeoCache, _resetEventOverridesCache } = await import('../lib/normalize.js')
 const { __setClientForTests } = await import('../lib/supabase-admin.js')
 
 /**
@@ -117,6 +117,7 @@ function makeMock({ venues = {}, events = {}, linkError = null, deleteError = nu
 
 beforeEach(() => {
   _resetVenueGeoCache()
+  _resetEventOverridesCache()
 })
 
 describe('linkEventVenue — venue-mint review flag', () => {
@@ -336,6 +337,55 @@ describe('setEventVenue — delegates to linkEventVenue, so the review flag appl
       await setEventVenue('e-set-locked', 'v-set-locked')
       assert.equal(calls.eventsUpdate, 0)
       assert.equal(events['e-set-locked'].needs_review, false)
+    } finally {
+      __setClientForTests(null)
+    }
+  })
+})
+
+describe('setEventVenue — admin venue lock (manual_overrides)', () => {
+  const geo = { address: '1 Main St', lat: 41.08, lng: -81.51 }
+
+  for (const key of ['venues', 'venue']) {
+    it(`manual_overrides.${key} → no delete and no link`, async () => {
+      const { client, calls } = makeMock({
+        venues: { 'v-lock': geo },
+        events: { 'e-lock': { needs_review: false, reviewed_at: null, manual_overrides: { [key]: { at: '2026-12-01', by: 'admin' } } } },
+      })
+      __setClientForTests(client)
+      try {
+        await setEventVenue('e-lock', 'v-lock')
+        assert.equal(calls.eventVenuesDelete, 0)
+        assert.equal(calls.eventVenuesUpsert, 0)
+      } finally {
+        __setClientForTests(null)
+      }
+    })
+  }
+
+  it('an unrelated override (title) still replaces the venue link', async () => {
+    const { client, calls } = makeMock({
+      venues: { 'v-free': geo },
+      events: { 'e-free': { needs_review: false, reviewed_at: null, manual_overrides: { title: { at: '2026-12-01', by: 'admin' } } } },
+    })
+    __setClientForTests(client)
+    try {
+      await setEventVenue('e-free', 'v-free')
+      assert.equal(calls.eventVenuesDelete, 1)
+      assert.equal(calls.eventVenuesUpsert, 1)
+      assert.deepEqual(calls.upsertRows[0], { event_id: 'e-free', venue_id: 'v-free' })
+    } finally {
+      __setClientForTests(null)
+    }
+  })
+
+  it('a null venueId never deletes existing links', async () => {
+    const { client, calls } = makeMock()
+    __setClientForTests(client)
+    try {
+      await setEventVenue('e-null', null)
+      assert.equal(calls.eventVenuesDelete, 0)
+      assert.equal(calls.eventsRead, 0)
     } finally {
       __setClientForTests(null)
     }

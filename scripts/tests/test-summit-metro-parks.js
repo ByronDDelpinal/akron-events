@@ -33,11 +33,12 @@ import {
   SPORTS_EVENT,
   EDUCATION_EVENT,
   ALL_DAY_MULTI_DAY,
+  VIRTUAL_VENUE,
   ALL_FIXTURES,
 } from './fixtures/summit-metro-parks-events.js'
 
 // ── Import shared utilities (pure functions) ─────────────────────────────────
-import { stripHtml, parseCostFromTribe, parseTagsFromTribe } from '../lib/normalize.js'
+import { stripHtml, parseCostFromTribe, parseTagsFromTribe, isVirtualVenueName } from '../lib/normalize.js'
 
 // ── Real scraper code (import-safe: main() is guarded) ───────────────────────
 import { resolveTribeTimes } from '../lib/tribe-events.js'
@@ -505,5 +506,37 @@ describe('Summit Metro Parks: buildRow times', () => {
 
   it('a missing start still yields a null start_at (row is skipped)', () => {
     assert.equal(buildRow(MISSING_START_DATE).start_at, null)
+  })
+})
+
+// ════════════════════════════════════════════════════════════════════════════
+// TESTS: event_attendance_mode + the virtual-venue marker
+// ════════════════════════════════════════════════════════════════════════════
+
+describe('Summit Metro Parks: buildRow event_attendance_mode', () => {
+  it('a "Virtual" Tribe venue yields an online event', () => {
+    assert.equal(buildRow(VIRTUAL_VENUE).event_attendance_mode, 'online')
+  })
+
+  it('a real park venue yields an offline event', () => {
+    assert.equal(buildRow(COMPLETE_EVENT).event_attendance_mode, 'offline')
+  })
+
+  it('a missing venue defaults to offline (no guessing)', () => {
+    assert.equal(buildRow(NO_VENUE).event_attendance_mode, 'offline')
+  })
+})
+
+describe('isVirtualVenueName', () => {
+  it('matches bare online markers, case/whitespace-insensitively', () => {
+    assert.equal(isVirtualVenueName('Virtual'), true)
+    assert.equal(isVirtualVenueName(' ONLINE event '), true)
+    assert.equal(isVirtualVenueName('Zoom'), true)
+  })
+
+  it('rejects TBD placeholders, real names containing a marker, and non-strings', () => {
+    assert.equal(isVirtualVenueName('TBD'), false)
+    assert.equal(isVirtualVenueName('Virtual Reality Arcade'), false)
+    assert.equal(isVirtualVenueName(null), false)
   })
 })

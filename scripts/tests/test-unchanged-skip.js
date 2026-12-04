@@ -304,6 +304,11 @@ describe('link helpers: no request for a link the snapshot already shows', () =>
     await setEventVenue('ev-1', 'v-1')
     assert.deepEqual(writes(fake.calls), ['event_venues.delete'])
   })
+  it('setEventVenue skips the DELETE when the event has no venue links yet', async () => {
+    const fake = await primed({ venues: [] })
+    await setEventVenue('ev-1', 'v-9')
+    assert.deepEqual(writes(fake.calls), ['event_venues.upsert'])
+  })
   it('linkEventOrganization skips a known link and writes an unknown one', async () => {
     const fake = await primed({ orgs: ['o-1'] })
     await linkEventOrganization('ev-1', 'o-1', { source: SOURCE })
