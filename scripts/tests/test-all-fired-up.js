@@ -32,12 +32,17 @@ import {
   parseDetail,
   buildRow,
   mapTags,
+  parseLoadMoreHref,
+  collectStackPages,
+  MAX_STACK_PAGES,
+  STACK_URL,
 } from '../scrape-all-fired-up.js'
 import { easternToIso } from '../lib/normalize.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fx = (name) => readFileSync(resolve(__dirname, 'fixtures', name), 'utf8')
 const STACK = fx('all-fired-up-stack.html')
+const STACK_LOADMORE = fx('all-fired-up-stack-page1-loadmore.html')
 const COWS = fx('all-fired-up-detail-cows.html')
 const GOOSE = fx('all-fired-up-detail-goose.html')
 
@@ -265,5 +270,100 @@ describe('mapTags', () => {
   it('always carries the source + place tags', () => {
     const t = mapTags('Anything')
     for (const base of ['all-fired-up', 'pottery', 'copley', 'summit-county']) assert.ok(t.includes(base))
+  })
+})
+
+describe('parseLoadMoreHref', () => {
+  it('resolves the Load More continuation against the Occasion origin', () => {
+    assert.equal(
+      parseLoadMoreHref(STACK_LOADMORE),
+      'https://app.getoccasion.com/p/stacks/2668/13945?start_date=2026-10-26&page_size=30',
+    )
+  })
+  it('returns null when the page has no Load More link', () => {
+    assert.equal(parseLoadMoreHref(STACK), null)
+    assert.equal(parseLoadMoreHref(''), null)
+  })
+  it('rejects a continuation on another host', () => {
+    assert.equal(parseLoadMoreHref('<a href="https://evil.example/x?start_date=2026-10-26">Load More</a>'), null)
+  })
+  it('the appended link does not change the parsed cards', () => {
+    assert.deepEqual(parseStackHtml(STACK_LOADMORE), parseStackHtml(STACK))
+  })
+})
+
+describe('collectStackPages', () => {
+  // Synthetic stack page: one minimal card per data-id, plus an optional Load More.
+  const card = (id) =>
+    `<div class="time-slot-list" data-id="${id}"><a href="/p/n/Tok${id.slice(-3)}">` +
+    `<div class="title-truncate">Class ${id}</div></a></div>`
+  const pageHtml = (ids, next) =>
+    ids.map(card).join('') + (next ? `<a href="${next}">Load More</a>` : '')
+  const P2 = '/p/stacks/2668/13945?start_date=2026-10-26'
+  const P2_ABS = `https://app.getoccasion.com${P2}`
+  const fakeFetcher = (pages) => {
+    const calls = []
+    const fetchHtml = async (url, i) => { calls.push([url, i]); return pages[url] ?? '' }
+    return { calls, fetchHtml }
+  }
+
+  it('unions two pages, drops a repeated data-id, stops at a page without a link', async () => {
+    const { calls, fetchHtml } = fakeFetcher({
+      [STACK_URL]: pageHtml(['2026120120001000001', '2026120220001000002'], P2),
+      [P2_ABS]: pageHtml(['2026120220001000002', '2026120320001000003']),
+    })
+    const { cards, pages } = await collectStackPages(fetchHtml, STACK_URL)
+    assert.deepEqual(cards.map((c) => c.dataId),
+      ['2026120120001000001', '2026120220001000002', '2026120320001000003'])
+    assert.equal(pages, 2)
+    assert.deepEqual(calls, [[STACK_URL, 0], [P2_ABS, 1]])
+  })
+
+  it('matches single-fetch behaviour when there is no Load More link', async () => {
+    const { calls, fetchHtml } = fakeFetcher({ [STACK_URL]: STACK })
+    const { cards, pages } = await collectStackPages(fetchHtml, STACK_URL)
+    assert.deepEqual(cards, parseStackHtml(STACK))
+    assert.equal(pages, 1)
+    assert.equal(calls.length, 1)
+  })
+
+  it('stops at maxPages', async () => {
+    // Every page links to a fresh next page, forever.
+    let n = 0
+    const fetchHtml = async () => { n++; return pageHtml([`20261201200010000${String(n).padStart(2, '0')}`], `/p/stacks/2668/13945?start_date=p${n}`) }
+    const { cards, pages } = await collectStackPages(fetchHtml, STACK_URL, { maxPages: 3 })
+    assert.equal(pages, 3)
+    assert.equal(n, 3)
+    assert.equal(cards.length, 3)
+    assert.equal(MAX_STACK_PAGES, 8)
+  })
+
+  it('page 2+ fetch failure stops paging and keeps earlier cards', async () => {
+    const calls = []
+    const fetchHtml = async (url, i) => {
+      calls.push(i)
+      if (i === 0) return pageHtml(['2026120120001000001'], P2)
+      throw new Error('continuation redirected off-origin')
+    }
+    const { cards, pages } = await collectStackPages(fetchHtml, STACK_URL)
+    assert.deepEqual(cards.map((c) => c.dataId), ['2026120120001000001'])
+    assert.equal(pages, 2)
+    assert.deepEqual(calls, [0, 1])
+  })
+
+  it('page 1 fetch failure still throws', async () => {
+    const fetchHtml = async () => { throw new Error('nav timeout') }
+    await assert.rejects(collectStackPages(fetchHtml, STACK_URL), /nav timeout/)
+  })
+
+  it('stops on a revisited URL', async () => {
+    const { calls, fetchHtml } = fakeFetcher({
+      [STACK_URL]: pageHtml(['2026120120001000001'], P2),
+      [P2_ABS]: pageHtml(['2026120220001000002'], P2), // links to itself
+    })
+    const { cards, pages } = await collectStackPages(fetchHtml, STACK_URL)
+    assert.equal(pages, 2)
+    assert.equal(calls.length, 2)
+    assert.equal(cards.length, 2)
   })
 })

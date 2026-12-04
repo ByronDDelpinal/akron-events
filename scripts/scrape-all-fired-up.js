@@ -65,6 +65,8 @@ const STACK_URL = `${APP_ORIGIN}/p/stacks/2668/13945`
 const SITE_URL = 'https://www.allfiredupakron.com'
 const PAST_GRACE_MS = 86_400_000
 const NAV_TIMEOUT_MS = 45_000
+// Hard cap on "Load More" pages followed per run (bounded crawl; ~30 cards/page).
+export const MAX_STACK_PAGES = 8
 
 // The fixed studio venue. Every in-studio class pins here; the detail <address>
 // is still parsed and gated so an off-site event can't silently inherit it.
@@ -200,6 +202,65 @@ export function parseStackHtml(html) {
     if (card) cards.push(card)
   }
   return cards
+}
+
+/**
+ * Absolute URL of the stack's "Load More" continuation, or null. The link is a
+ * plain <a href="…?start_date=…"> in the raw HTML; we prefer the anchor whose
+ * text says "Load More" and fall back to the first start_date anchor. The href
+ * is resolved against APP_ORIGIN and anything off that origin is rejected, so
+ * pagination can never wander to another host. Pure; exported for tests.
+ */
+export function parseLoadMoreHref(html) {
+  const anchors = [...String(html || '').matchAll(/<a\b[^>]*\bhref="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi)]
+    .map((m) => ({ href: decodeEntities(m[1]).trim(), text: stripHtml(m[2]) }))
+    .filter((a) => /[?&]start_date=/.test(a.href))
+  const pick = anchors.find((a) => /load\s*more/i.test(a.text)) || anchors[0]
+  if (!pick) return null
+  try {
+    const url = new URL(pick.href, APP_ORIGIN)
+    return url.origin === APP_ORIGIN ? url.href : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Walk the paginated stack: fetch a page, keep cards whose data-id is unseen
+ * (cards without a data-id are kept as-is), then follow the Load More link.
+ * Stops when there is no link, the link was already visited, or `maxPages`
+ * pages have been fetched. `fetchHtml(url, pageIndex)` returns the page HTML.
+ * A failed page-1 fetch throws (the run fails as before); a failed page 2+
+ * fetch logs a warning and stops, keeping the cards already collected.
+ * Pure apart from the injected fetcher; exported for tests.
+ * Returns { cards, pages } where pages is the number of pages fetched.
+ */
+export async function collectStackPages(fetchHtml, startUrl, { maxPages = MAX_STACK_PAGES } = {}) {
+  const cards = []
+  const seenIds = new Set()
+  const visited = new Set()
+  let url = startUrl
+  while (url && !visited.has(url) && visited.size < maxPages) {
+    visited.add(url)
+    const pageIndex = visited.size - 1
+    let html
+    try {
+      html = await fetchHtml(url, pageIndex)
+    } catch (err) {
+      if (pageIndex === 0) throw err
+      console.warn(`  ⚠ Stack page ${pageIndex + 1} failed (${err.message}); keeping ${cards.length} card(s) from earlier pages.`)
+      break
+    }
+    for (const card of parseStackHtml(html)) {
+      if (card.dataId) {
+        if (seenIds.has(card.dataId)) continue
+        seenIds.add(card.dataId)
+      }
+      cards.push(card)
+    }
+    url = parseLoadMoreHref(html)
+  }
+  return { cards, pages: visited.size }
 }
 
 /** True when a card's title is a non-event product (kit / to-go / interview). */
@@ -342,7 +403,8 @@ export function buildRow(card, detail = null, todayIso = easternTodayIso()) {
 // Chromium is reused for the stack list AND every detail page.
 
 /**
- * Render the stack list, then each unique detail page, in a single browser.
+ * Render every stack list page (following Load More), then each unique detail
+ * page, in a single browser.
  * Returns { cards, details }. When `withDetails` is false (dry-run) the detail
  * pages are skipped. Exported-shape data feeds the pure buildRow().
  */
@@ -350,10 +412,19 @@ async function collect({ withDetails = true } = {}) {
   return withBrowser(async (browser) => {
     const page = await newConfiguredPage(browser)
 
-    await page.goto(STACK_URL, { waitUntil: 'networkidle2', timeout: NAV_TIMEOUT_MS })
-    // The cards render client-side; wait for at least one before reading.
-    await page.waitForSelector('.time-slot-list', { timeout: NAV_TIMEOUT_MS })
-    const cards = parseStackHtml(await page.content())
+    const { cards, pages } = await collectStackPages(async (url, pageIndex) => {
+      await page.goto(url, { waitUntil: 'networkidle2', timeout: NAV_TIMEOUT_MS })
+      // A continuation that redirected off Occasion is not ours to read; the
+      // throw makes collectStackPages warn and stop paginating.
+      if (pageIndex > 0 && new URL(page.url()).origin !== APP_ORIGIN) {
+        throw new Error(`continuation redirected off-origin to ${new URL(page.url()).origin}`)
+      }
+      // The cards render client-side; wait for at least one before reading.
+      // Page 1 only: a continuation page may legitimately be empty.
+      if (pageIndex === 0) await page.waitForSelector('.time-slot-list', { timeout: NAV_TIMEOUT_MS })
+      return page.content()
+    }, STACK_URL)
+    if (pages > 1) console.log(`  Followed Load More across ${pages} stack page(s).`)
 
     const details = new Map()
     if (withDetails) {
