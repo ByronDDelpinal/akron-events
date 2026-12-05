@@ -748,4 +748,196 @@ describe('Akron Life — collapseDuplicateListings (one show, two Evvnt ids)', a
     assert.equal(dropped, 0)
     assert.deepEqual(rows, [a, c, b])
   })
+
+  // ── Related-title grouping (same start + venue, no time tolerance) ──────
+  const stBernard  = { name: 'St Bernard Catholic Church', town: 'Akron' }
+  const northfield = { name: 'Northfield Park Racino - Center Stage', town: 'Northfield' }
+  const at = (hhmm) => `2026-12-12T${hhmm}:00-05:00`
+
+  const positives = [
+    {
+      name: 'P1 shared show name (CATHEDRALS) → lowest id wins',
+      rows: [
+        mk(108909782, { title: 'Matt Maher: CATHEDRALS: Adventide Edition', venue: stBernard, start_time: at('19:00') }),
+        mk(108906328, { title: 'Sarah Kroger: CATHEDRALS: Adventide Edition', venue: stBernard, start_time: at('19:00') }),
+      ],
+      winner: 108906328, droppedIds: ['108909782'],
+    },
+    {
+      name: 'P2 delimited prefix ("Lady A" vs "Lady A: This Winter\'s Night Tour")',
+      rows: [
+        mk(108502894, { title: "Lady A: This Winter's Night Tour", venue: northfield, start_time: at('19:00') }),
+        mk(108495620, { title: 'Lady A', venue: northfield, start_time: at('19:00') }),
+      ],
+      winner: 108495620, droppedIds: ['108502894'],
+    },
+    {
+      name: 'P3 "w/" support billing; winner absorbs loser description',
+      rows: [
+        mk(42681646,  { title: 'The Shootouts', description: '', summary: '' }),
+        mk(108241425, { title: 'The Shootouts w/ Rye Valley', description: 'Honky-tonk night.' }),
+      ],
+      winner: 42681646, droppedIds: ['108241425'],
+      check: (row) => assert.equal(row.description, 'Honky-tonk night.'),
+    },
+    {
+      name: 'P4 transitive grouping ("X", "X: Tour", "x") → one row',
+      rows: [
+        mk(30, { title: 'Xavier Rudd: Tour' }),
+        mk(20, { title: 'Xavier Rudd' }),
+        mk(10, { title: 'xavier rudd' }),
+      ],
+      winner: 10, droppedIds: ['20', '30'],
+    },
+  ]
+  for (const t of positives) {
+    it(t.name, () => {
+      const { rows, dropped, droppedIds } = collapseDuplicateListings(t.rows)
+      assert.equal(rows.length, 1)
+      assert.equal(dropped, t.droppedIds.length)
+      assert.deepEqual([...droppedIds].sort(), [...t.droppedIds].sort())
+      assert.equal(rows[0].source_id, t.winner)
+      if (t.check) t.check(rows[0])
+    })
+  }
+
+  const negatives = [
+    { name: 'N1 same title, 19:00 vs 21:30', rows: [
+      mk(1, { start_time: at('19:00') }), mk(2, { start_time: at('21:30') })] },
+    { name: 'N2 "Lady A" 19:00 vs "Lady A: ..." 19:30 (no time tolerance)', rows: [
+      mk(1, { title: 'Lady A', venue: northfield, start_time: at('19:00') }),
+      mk(2, { title: "Lady A: This Winter's Night Tour", venue: northfield, start_time: at('19:30') })] },
+    { name: 'N3a R1 pair at different venues', rows: [
+      mk(1, { title: 'Lady A', venue: civic }),
+      mk(2, { title: "Lady A: This Winter's Night Tour", venue: goodyear })] },
+    { name: 'N3b R2 pair at different venues', rows: [
+      mk(1, { title: 'Sarah Kroger: CATHEDRALS: Adventide Edition', venue: civic }),
+      mk(2, { title: 'Matt Maher: CATHEDRALS: Adventide Edition', venue: stBernard })] },
+    { name: 'N4 "Holiday Matinee" 13:00 vs 13:30', rows: [
+      mk(1, { title: 'Holiday Matinee', start_time: at('13:00') }),
+      mk(2, { title: 'Holiday Matinee', start_time: at('13:30') })] },
+    { name: 'N5a unrelated classes in the same slot', rows: [
+      mk(1, { title: 'Audition Technique I' }), mk(2, { title: 'Broadway Babes' })] },
+    { name: 'N5b "Audition Technique I" vs "II" (no delimiter)', rows: [
+      mk(1, { title: 'Audition Technique I' }), mk(2, { title: 'Audition Technique II' })] },
+    { name: 'N6 different titles with identical descriptions', rows: [
+      mk(1, { title: 'Full Day Friday', description: 'Camp day.' }),
+      mk(2, { title: 'Half Day Morning Friday', description: 'Camp day.' })] },
+    { name: 'N7a equal heads, different tails (em dash)', rows: [
+      mk(1, { title: 'Job Readiness — Ace Your Interview' }),
+      mk(2, { title: 'Job Readiness — Find Unadvertised Jobs' })] },
+    { name: 'N7b equal heads, different tails (colon)', rows: [
+      mk(1, { title: 'Intro to Acting: Improv' }),
+      mk(2, { title: 'Intro to Acting: Once Upon a Time' })] },
+    { name: 'N8 shared tail too short for R2 ("Animal Kingdom")', rows: [
+      mk(1, { title: 'Kids Take The Stage: Animal Kingdom' }),
+      mk(2, { title: 'Teens Take The Stage: Animal Kingdom' })] },
+    { name: 'N9 unrelated bands, one empty description', rows: [
+      mk(1, { title: 'Needle//Fear', description: '' }),
+      mk(2, { title: 'PISS ANT', description: 'Punk night.' })] },
+    { name: 'N10 short head under 4 chars ("Sap" vs "Sap: Erasure Tour")', rows: [
+      mk(1, { title: 'Sap' }), mk(2, { title: 'Sap: Erasure Tour' })] },
+    ...[
+      ['Ages 5-7: Super Ninja Warrior Class', 'Ages 8-12: Super Ninja Warrior Class'],
+      ['Session 1 - Super Ninja Warrior Training', 'Session 2 - Super Ninja Warrior Training'],
+      ['Room A: Preschool Story Time Fun', 'Room B: Preschool Story Time Fun'],
+      ['Kids: Holiday Craft Workshop Morning', 'Teens: Holiday Craft Workshop Morning'],
+      ['Live Music - Open Mic Night', 'Trivia - Open Mic Night'],
+      ['Breakfast with Santa', 'Breakfast'],
+      ['Yoga with Goats', 'Yoga'],
+      ['Beginners: Pottery Wheel Throwing Basics', 'Experienced: Pottery Wheel Throwing Basics'],
+      ['Morning Yoga: Gentle Flow Stretch Hour', 'Evening Yoga: Gentle Flow Stretch Hour'],
+      ['Saturday Sessions: Watercolor Landscape Painting', 'Sunday Sessions: Watercolor Landscape Painting'],
+      ['Weekend Classes: Watercolor Landscape Painting', 'Weekday Classes: Watercolor Landscape Painting'],
+    ].map(([x, y]) => ({ name: `N11 "${x}" vs "${y}"`, rows: [mk(1, { title: x }), mk(2, { title: y })] })),
+  ]
+  for (const t of negatives) {
+    it(t.name, () => {
+      const { rows, dropped, droppedIds } = collapseDuplicateListings(t.rows)
+      assert.equal(rows.length, 2)
+      assert.equal(dropped, 0)
+      assert.deepEqual(droppedIds, [])
+      assert.equal(rows[0], t.rows[0])
+      assert.equal(rows[1], t.rows[1])
+    })
+  }
+
+  // Ambiguous umbrella: a bare title related to two mutually unrelated
+  // siblings merges with neither, whatever its id or the feed order.
+  const umbrellas = [
+    ['Job Readiness', 'Job Readiness — Ace Your Interview', 'Job Readiness — Find Unadvertised Jobs'],
+    ['Intro to Acting', 'Intro to Acting: Improv', 'Intro to Acting: Once Upon a Time'],
+  ]
+  const permutations = (xs) => xs.length <= 1 ? [xs]
+    : xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]))
+  for (const [u, s1, s2] of umbrellas) {
+    for (const [label, ids] of [['lowest', [1, 5, 7]], ['middle', [6, 5, 7]], ['highest', [9, 5, 7]]]) {
+      it(`N12 umbrella "${u}" with the ${label} id → all 3 survive in every feed order`, () => {
+        const base = [mk(ids[0], { title: u }), mk(ids[1], { title: s1 }), mk(ids[2], { title: s2 })]
+        for (const input of permutations(base)) {
+          const { rows, dropped } = collapseDuplicateListings(input)
+          assert.equal(dropped, 0)
+          assert.deepEqual(rows, input)
+        }
+      })
+    }
+  }
+
+  it('N13 mixed chain: "Lady A" stays apart; the two "… with Special Guest" titles merge', () => {
+    const input = [
+      mk(5, { title: 'Lady A' }),
+      mk(7, { title: 'Lady A with Special Guest: Tour Name Here Now' }),
+      mk(9, { title: 'Opener with Special Guest: Tour Name Here Now' }),
+    ]
+    for (const perm of permutations(input)) {
+      const { rows, droppedIds } = collapseDuplicateListings(perm)
+      assert.deepEqual(rows.map((r) => r.source_id).sort(), [5, 7])
+      assert.deepEqual(droppedIds, ['9'])
+    }
+  })
+
+  it('P5 collapse result is feed-order independent ("X", "X: Tour", "x")', () => {
+    const input = [mk(30, { title: 'Xavier Rudd: Tour' }), mk(20, { title: 'Xavier Rudd' }), mk(10, { title: 'xavier rudd' })]
+    for (const perm of permutations(input)) {
+      const { rows, droppedIds } = collapseDuplicateListings(perm)
+      assert.deepEqual(rows.map((r) => r.source_id), [10])
+      assert.deepEqual([...droppedIds].sort(), ['20', '30'])
+    }
+  })
+
+  it('emits a group at its first-seen member position, passthroughs keep theirs', () => {
+    const a = mk(9, { title: 'Lady A: Tour' })
+    const b = mk(50, { title: 'Unrelated Show' })
+    const c = mk(3, { start_time: 'not a date' })
+    const d = mk(4, { title: 'Lady A' })
+    const { rows } = collapseDuplicateListings([a, b, c, d])
+    assert.deepEqual(rows.map((r) => r.source_id), [4, 50, 3])
+  })
+})
+
+describe('Akron Life — listingTitlesRelated', async () => {
+  const { listingTitlesRelated } = await import('../scrape-akron-life.js')
+  const cases = [
+    ['O.A.R. - Live!', 'oar live', true],
+    ['Feeling 22', 'Feeling 22 - A Tribute to Taylor Swift', true],
+    ['The Shootouts w/ Rye Valley', 'The Shootouts', true],
+    ['Big Band with Jane Doe', 'Big Band', false],
+    ['Breakfast with Santa', 'Breakfast', false],
+    ['Headliner ft. Opener', 'Headliner', true],
+    ['Headliner ft Opener', 'Headliner', false],
+    ['Ages 5-7: Super Ninja Warrior Class', 'Ages 8-12: Super Ninja Warrior Class', false],
+    ['Sarah Kroger: CATHEDRALS: Adventide Edition', 'Matt Maher: CATHEDRALS: Adventide Edition', true],
+    ['Lewis Black', 'Lewis Black Live', false],
+    ['Sap', 'Sap: Erasure Tour', false],
+    ['Intro to Acting: Improv', 'Intro to Acting: Once Upon a Time', false],
+    ['Kids Take The Stage: Animal Kingdom', 'Teens Take The Stage: Animal Kingdom', false],
+    ['', '', false],
+    [null, 'Lady A', false],
+  ]
+  for (const [a, b, want] of cases) {
+    it(`${JSON.stringify(a)} ~ ${JSON.stringify(b)} → ${want}`, () => {
+      assert.equal(listingTitlesRelated(a, b), want)
+      assert.equal(listingTitlesRelated(b, a), want)
+    })
+  }
 })

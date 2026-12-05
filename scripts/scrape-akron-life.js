@@ -443,9 +443,18 @@ function toUtcIso(s) {
  * survive fetchAllEvvntEvents' id-keyed Map, so the same show used to upsert
  * twice under different source_ids. Collapse them here.
  *
- * Key = squashed title + start_at (UTC, to the second) + canonical venue name.
- * Sibling sessions (different start_at) and same-title shows at a different
- * venue are distinct keys and survive. Winner = lowest numeric listing id
+ * Rows are bucketed by start_at (UTC, to the second) + canonical venue name;
+ * there is no time tolerance. Within a bucket, rows whose titles are related
+ * (listingTitlesRelated: same squashed title, a delimited prefix such as
+ * "Lady A" vs "Lady A: This Winter's Night Tour", or a shared show name such
+ * as "X: CATHEDRALS: Adventide Edition" vs "Y: CATHEDRALS: Adventide Edition")
+ * are grouped. Grouping runs in listingId order and is complete-linkage
+ * (every pair in a group is related); a title related to two mutually
+ * unrelated titles (a bare "Job Readiness" umbrella) is ambiguous and merges
+ * with nothing, so the result never depends on feed order. Sibling
+ * sessions (different start_at), shows at a different venue, and unrelated
+ * titles in the same slot survive. Each group is emitted at its first-seen
+ * member's position. Winner = lowest numeric listing id
  * (stable across re-scrapes; feed order is not). Images, description and
  * links are filled from losers only when the winner lacks them; losers are
  * never upserted. Pure, no I/O.
@@ -462,20 +471,95 @@ function squashTitle(title) {
   return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
 }
 
-export function collapseDuplicateListings(rows) {
-  // Ordered entries: a key (groupable) or a passthrough row whose start_time
-  // did not parse. Unparseable starts never collapse (they'd all share a
-  // "null" key) and keep their relative position in the output.
-  const groups  = new Map()
-  const order   = []
-  for (const e of rows) {
-    const start_at = toUtcIso(e.start_time)
-    if (!start_at) { order.push({ row: e }); continue }
-    const venue    = String(canonicalVenueName(e.venue?.name) || '').toLowerCase().trim()
-    const key      = `${squashTitle(e.title)}|${start_at}|${venue}`
-    if (!groups.has(key)) { groups.set(key, []); order.push({ key }) }
-    groups.get(key).push(e)
+// First delimiter for the R1 prefix rule: ":" or a spaced dash/pipe, or a
+// punctuated billing joiner ("w/", "feat.", "ft."). Bare "with" is NOT a
+// delimiter ("Breakfast with Santa" is not "Breakfast").
+const PREFIX_SPLIT_RE = /^(.+?)(?:\s*:\s*|\s+[-–—|]\s+|\s+(?:w\/|feat\.|ft\.)\s+)(.+)$/i
+// First delimiter for the R2 shared-show rule: ":" or a spaced dash/pipe only.
+const SHOW_SPLIT_RE   = /^(.+?)(?:\s*:\s*|\s+[-–—|]\s+)(.+)$/
+// R2 heads that name a session, audience or format rather than a performer
+// ("Ages 5-7: …" vs "Ages 8-12: …", "Kids: …" vs "Teens: …") are siblings.
+const SESSION_HEAD_RE = /\b(ages?|grades?|sessions?|class(es)?|rooms?|parts?|weeks?|days?|levels?|groups?|kids|teens|adults|seniors|toddlers?|preschool(ers)?|beginners?|intermediate|advanced|experienced|morning|afternoon|evening|night|matinee|live|music|trivia)\b|\d/i
+
+/**
+ * True when two Evvnt titles in the same start/venue slot plausibly name the
+ * same show. Pure. Rules (any one suffices):
+ *  R0  identical squashed titles.
+ *  R1  the shorter title equals the head of the longer one before its first
+ *      delimiter ("The Shootouts" ~ "The Shootouts w/ Rye Valley"); the
+ *      shorter must squash to >= 4 chars ("Sap" never matches).
+ *  R2  different heads but an identical, substantial tail (>= 3 words and
+ *      >= 12 squashed chars): "Sarah Kroger: CATHEDRALS: Adventide Edition"
+ *      ~ "Matt Maher: CATHEDRALS: Adventide Edition". Never when either
+ *      head names a session/audience/format (SESSION_HEAD_RE).
+ * Equal heads with different tails, and plain word prefixes with no
+ * delimiter ("Lewis Black" vs "Lewis Black Live"), are not related.
+ */
+export function listingTitlesRelated(a, b) {
+  const sa = squashTitle(a), sb = squashTitle(b)
+  if (!sa || !sb) return false
+  if (sa === sb) return true
+
+  const rawA = String(a || '').trim(), rawB = String(b || '').trim()
+  const [longer, sShort] = rawA.length >= rawB.length ? [rawA, sb] : [rawB, sa]
+  const pm = PREFIX_SPLIT_RE.exec(longer)
+  if (pm && sShort.length >= 4 && squashTitle(pm[1]) === sShort) return true
+
+  const ma = SHOW_SPLIT_RE.exec(rawA), mb = SHOW_SPLIT_RE.exec(rawB)
+  if (ma && mb && squashTitle(ma[1]) !== squashTitle(mb[1]) &&
+      !SESSION_HEAD_RE.test(ma[1]) && !SESSION_HEAD_RE.test(mb[1])) {
+    const tail = squashTitle(ma[2])
+    const words = String(ma[2]).split(/[^A-Za-z0-9]+/).filter(Boolean).length
+    if (tail === squashTitle(mb[2]) && words >= 3 && tail.length >= 12) return true
   }
+  return false
+}
+
+export function collapseDuplicateListings(rows) {
+  // Bucket by start + venue. Unparseable starts never collapse (they'd all
+  // share a "null" key) and keep their relative position in the output.
+  const buckets = new Map()
+  const rowKey  = new Array(rows.length).fill(null)
+  rows.forEach((e, i) => {
+    const start_at = toUtcIso(e.start_time)
+    if (!start_at) return
+    const venue = String(canonicalVenueName(e.venue?.name) || '').toLowerCase().trim()
+    const key   = `${start_at}|${venue}`
+    rowKey[i] = key
+    if (!buckets.has(key)) buckets.set(key, [])
+    buckets.get(key).push(i)
+  })
+
+  // Per bucket, in listingId order (index tie-break) so the result never
+  // depends on feed order:
+  //  - a row related to two rows that are NOT related to each other is an
+  //    ambiguous umbrella ("Job Readiness" vs "— Ace Your Interview" and
+  //    "— Find Unadvertised Jobs"): it stays a singleton and links nothing;
+  //  - the rest group by complete linkage: a row joins the first group whose
+  //    EVERY member it is related to, else starts a new group.
+  const groupOf = rows.map((_, i) => i)
+  for (const idxs of buckets.values()) {
+    if (idxs.length < 2) continue
+    const sorted = [...idxs].sort((x, y) => (listingId(rows[x]) - listingId(rows[y])) || (x - y))
+    const rel = sorted.map((x) => sorted.map((y) => x !== y && listingTitlesRelated(rows[x].title, rows[y].title)))
+    const ambiguous = rel.map((r) => r.some((rp, p) => rp && r.some((rq, q) => rq && p !== q && !rel[p][q])))
+    const bucketGroups = []
+    sorted.forEach((i, k) => {
+      if (ambiguous[k]) return
+      const g = bucketGroups.find((members) => members.every((m) => rel[k][m]))
+      if (g) { g.push(k); groupOf[i] = sorted[g[0]] } else bucketGroups.push([k])
+    })
+  }
+
+  // Emit each group at the position of its first-seen member.
+  const groups = new Map()
+  const order  = []
+  rows.forEach((e, i) => {
+    if (rowKey[i] === null) { order.push({ row: e }); return }
+    const root = groupOf[i]
+    if (!groups.has(root)) { groups.set(root, []); order.push({ key: root }) }
+    groups.get(root).push(e)
+  })
 
   const out = []
   const droppedIds = []
