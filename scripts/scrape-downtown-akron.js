@@ -35,6 +35,7 @@ import {
 // string is what the digest matches on, so it is shared rather than re-declared.
 import { withDateOnlyTimeNote } from './lib/ics.js'
 import { addDaysYmd } from '../src/lib/recurrence.js'
+import { proseTime } from './lib/prose-time.js'
 import { getPublishedEventsAtVenue, classifyAggregatorEvent } from './lib/source-tiers.js'
 
 const BASE_URL = 'https://www.downtownakron.com'
@@ -116,8 +117,9 @@ function parseTime(raw) {
 }
 
 // SANCTIONED-DEFAULT-TIME
-// A DAP card that gives a date but no time div gets noon Eastern. That is
-// deliberate, not an oversight, and it is no longer an open question. The
+// A DAP card that gives a date but no time div, and whose detail-page prose
+// does not yield exactly one time either (see resolveCardTime / proseTime),
+// gets noon Eastern. That is deliberate, not an oversight, and it is no longer an open question. The
 // alternatives were both rejected: a null start_at is not storable (every feed
 // orders and filters on it), and midnight — which this scraper used to emit
 // via easternToIso's empty-time branch — is actively harmful, because the
@@ -151,6 +153,34 @@ function resolveStart(dateStr, timeStr) {
   return {
     startAt:         easternToIso(dateStr, timeStr ?? DATE_ONLY_DEFAULT_TIME),
     timeSynthesized: timeStr == null,
+  }
+}
+
+/**
+ * Pick the time inputs for resolveStart/computeEndAt. The card's own time div
+ * always wins and the prose is never consulted. Only a timeless card falls back
+ * to the detail page's description, read by the shared proseTime helper with
+ * its default (narrow) options: exactly one clock expression, or an explicitly
+ * stated start, or nothing. proseTime's "h:mm am|pm" output is normalized to
+ * HH:MM:00 through parseTimeToken so computeEndAt/hhmmToMinutes can split it.
+ *
+ * `detailDescription` must be the source's raw parsed description, never one
+ * that already carries our DATE_ONLY_TIME_NOTE disclosure.
+ *
+ * Returns `{ timeStr, endTimeStr, timeSource: 'card'|'detail'|null }`.
+ */
+export function resolveCardTime(ev, detailDescription) {
+  if (ev.timeStr != null) {
+    return { timeStr: ev.timeStr, endTimeStr: ev.endTimeStr ?? null, timeSource: 'card' }
+  }
+  const prose = proseTime(detailDescription)
+  const timeStr = prose ? parseTimeToken(prose.startTime) : null
+  if (timeStr == null) return { timeStr: null, endTimeStr: null, timeSource: null }
+  const endTimeStr = prose.endTime ? parseTimeToken(prose.endTime) : null
+  return {
+    timeStr,
+    endTimeStr: endTimeStr === timeStr ? null : endTimeStr,
+    timeSource: 'detail',
   }
 }
 
@@ -601,21 +631,59 @@ async function venueEventsFor(venueId) {
   return venueEventsCache.get(venueId)
 }
 
+/**
+ * Crawl the event's own detail page for the description + poster image — the
+ * calendar list cards carry neither, which is why DAP events showed up blank
+ * (e.g. "Ghost Slime in the Biergarten"). Best-effort: on failure the event is
+ * kept with null description/image rather than dropped, and a timeless card's
+ * null description falls through to the noon default.
+ */
+async function fetchDetail(ev) {
+  let description = null, imageUrl = null
+  try {
+    const detailHtml = await fetchHtml(ev.linkHref)
+    ;({ description, imageUrl } = parseDetailPage(detailHtml))
+  } catch (detailErr) {
+    console.warn(`  ⚠ Detail fetch failed for "${ev.title}": ${detailErr.message}`)
+  }
+  await new Promise((r) => setTimeout(r, 250)) // polite delay between detail pages
+  return { description, imageUrl }
+}
+
 async function processEvents(events, organizerId) {
-  let inserted = 0, skipped = 0, suppressedByTier = 0, flaggedForReview = 0
+  let inserted = 0, skipped = 0, suppressedByTier = 0, flaggedForReview = 0, timeFromDetail = 0
 
   for (const ev of events) {
     try {
       const venueId = await ensureVenueByName(ev.venueName)
-      // Timeless cards get noon ET, disclosed and flagged — see the
+
+      // An unparseable date is a skip whatever the time, so check it before
+      // spending a detail-page request on the card.
+      if (!easternToIso(ev.dateStr, DATE_ONLY_DEFAULT_TIME)) { skipped++; continue }
+
+      // A timeless card's time often lives in the detail prose ("Every
+      // Thursday from 3-9 pm"), so fetch it BEFORE resolving the start. A card
+      // with its own time never consults the prose: fetch only after it
+      // survives tier suppression, below.
+      let detail = ev.timeStr == null ? await fetchDetail(ev) : null
+
+      // Card time first, then exactly-one-time detail prose (resolveCardTime).
+      // A time read from the source's own prose is real, not synthesized: no
+      // note, no needs_review from this path. Only when neither yields a time
+      // does the card get noon ET, disclosed and flagged — see the
       // SANCTIONED-DEFAULT-TIME block above resolveStart for why midnight was
       // rejected. Same marker in scrape-city-of-cuyahoga-falls.js,
       // scrape-ohio-erie-canalway.js, and scrape-ohio-festivals.js.
-      const { startAt, timeSynthesized } = resolveStart(ev.dateStr, ev.timeStr)
+      const t = resolveCardTime(ev, detail?.description ?? null)
+      if (t.timeSource === 'detail') {
+        timeFromDetail++
+        console.log(`  ⏱ time from detail prose for "${ev.title}": ${t.timeStr}-${t.endTimeStr ?? '?'}`)
+      }
+      const { startAt, timeSynthesized } = resolveStart(ev.dateStr, t.timeStr)
       if (!startAt) { skipped++; continue }
-      // Only a card that gave both ends gets an end_at; a synthesized noon
+      // Only a start with a real end gets an end_at; a synthesized noon
       // start has nothing real to anchor an end to (see computeEndAt).
-      const endAt = timeSynthesized ? null : computeEndAt(ev.dateStr, ev.timeStr, ev.endTimeStr)
+      const endAt = timeSynthesized ? null : computeEndAt(ev.dateStr, t.timeStr, t.endTimeStr)
 
       const atVenue = await venueEventsFor(venueId)
       const { suppress, needsReview, reason } = classifyAggregatorEvent(
@@ -630,22 +698,12 @@ async function processEvents(events, organizerId) {
         continue
       }
 
-      // Crawl the event's own detail page for the description + poster image —
-      // the calendar list cards carry neither, which is why DAP events showed up
-      // blank (e.g. "Ghost Slime in the Biergarten"). Best-effort: on failure we
-      // keep the event with null description/image rather than dropping it.
-      let description = null, imageUrl = null
-      try {
-        const detailHtml = await fetchHtml(ev.linkHref)
-        ;({ description, imageUrl } = parseDetailPage(detailHtml))
-      } catch (detailErr) {
-        console.warn(`  ⚠ Detail fetch failed for "${ev.title}": ${detailErr.message}`)
-      }
-      await new Promise((r) => setTimeout(r, 250)) // polite delay between detail pages
+      if (!detail) detail = await fetchDetail(ev)
+      const { description, imageUrl } = detail
 
-      // The card carried no time, so noon was invented (see resolveStart).
-      // Say so in the description. A null/blank description gets no note by
-      // design — the sentence is a suffix to real prose, never a description
+      // Neither the card nor the detail prose carried a time, so noon was
+      // invented (see resolveStart). Say so in the description. A null/blank
+      // description gets no note by design — the sentence is a suffix to real prose, never a description
       // in its own right — so those rows are covered by needs_review alone,
       // same as the ICS path. The note is appended last so nothing that scores
       // the source's own copy ever sees our boilerplate.
@@ -697,7 +755,7 @@ async function processEvents(events, organizerId) {
     }
   }
 
-  return { inserted, skipped, suppressedByTier, flaggedForReview }
+  return { inserted, skipped, suppressedByTier, flaggedForReview, timeFromDetail }
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
@@ -786,7 +844,8 @@ async function main() {
     }
 
     console.log(`\n📥  Processing ${visible.length} events…`)
-    const { inserted, skipped, suppressedByTier, flaggedForReview } = await processEvents(visible, organizerId)
+    const { inserted, skipped, suppressedByTier, flaggedForReview, timeFromDetail } = await processEvents(visible, organizerId)
+    if (timeFromDetail > 0) console.log(`  Read ${timeFromDetail} start time(s) from detail-page prose (card had none).`)
     if (suppressedByTier > 0) console.log(`  Suppressed ${suppressedByTier} event(s) — covered by a trusted source or higher-priority aggregator.`)
     if (flaggedForReview > 0) console.log(`  Flagged ${flaggedForReview} event(s) needs_review — venue has Tier-1/2 coverage but nothing nearby.`)
 

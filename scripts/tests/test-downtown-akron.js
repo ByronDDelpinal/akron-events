@@ -14,6 +14,7 @@ import {
   computeEndAt,
   reconstructDate,
   resolveStart,
+  resolveCardTime,
   filterFutureEvents,
   directlyScrapedVenue,
   directlyScrapedTitle,
@@ -289,6 +290,60 @@ describe('Downtown Akron: the noon default is disclosed, never silent', () => {
     const { startAt, timeSynthesized } = resolveStart(timeless.dateStr, timeless.timeStr)
     assert.equal(timeSynthesized, true)
     assert.ok(startAt.endsWith('T16:00:00.000Z'), `expected noon EDT, got ${startAt}`)
+  })
+})
+
+describe('Downtown Akron: timeless cards read their time from detail-page prose', () => {
+  // Lock 3 "College ID Thursdays": the card has no time div, the detail page
+  // says "Every Thursday from 3-9 pm". It used to land at a disclosed noon.
+  const timeless = { dateStr: '2026-12-10', timeStr: null, endTimeStr: null }
+  const DETAIL_HTML = '<h2>Details</h2><p>Every Thursday from 3-9 pm, show your college ID ' +
+    'for discounted skating at Lock 3.</p><p>Visit Website</p><footer>Greystone Hall</footer>'
+
+  it('"Every Thursday from 3-9 pm" -> 15:00-21:00, detail, real (not synthesized)', () => {
+    const { description } = parseDetailPage(DETAIL_HTML)
+    const t = resolveCardTime(timeless, description)
+    assert.deepEqual(t, { timeStr: '15:00:00', endTimeStr: '21:00:00', timeSource: 'detail' })
+    const { startAt, timeSynthesized } = resolveStart(timeless.dateStr, t.timeStr)
+    assert.equal(startAt, '2026-12-10T20:00:00.000Z')  // 3 pm EST
+    assert.equal(timeSynthesized, false)
+    assert.equal(computeEndAt(timeless.dateStr, t.timeStr, t.endTimeStr), '2026-12-11T02:00:00.000Z')
+    // Same expression processEvents uses: a prose-derived time gets no note.
+    const stored = timeSynthesized ? withDateOnlyTimeNote(description) : description
+    assert.ok(!stored.includes(DATE_ONLY_TIME_NOTE))
+  })
+
+  const matches = [
+    ['Open 11-2 pm', '11:00:00', '14:00:00'],
+    ['Live music from 7:30 - 10 p.m. on the patio.', '19:30:00', '22:00:00'],
+    ['Doors open at 6 p.m. The show starts at 8 p.m.', '20:00:00', null],
+  ]
+  for (const [text, start, end] of matches) {
+    it(`matches: ${JSON.stringify(text)}`, () => {
+      assert.deepEqual(resolveCardTime(timeless, text), { timeStr: start, endTimeStr: end, timeSource: 'detail' })
+    })
+  }
+
+  const declines = [
+    'For ages 3-9', 'Dec 12-14', '$5-10 at the door', 'Call 330-375-2835', 'Room 245',
+    'doors 6pm, show 8pm', '6:30am registration, 8am race', null, '',
+  ]
+  for (const text of declines) {
+    it(`declines: ${JSON.stringify(text)} -> noon default path`, () => {
+      const t = resolveCardTime(timeless, text)
+      assert.deepEqual(t, { timeStr: null, endTimeStr: null, timeSource: null })
+      assert.equal(resolveStart(timeless.dateStr, t.timeStr).timeSynthesized, true)
+    })
+  }
+
+  it('the card time wins; prose is never consulted', () => {
+    const carded = { dateStr: '2026-12-10', timeStr: '19:00:00', endTimeStr: null }
+    assert.deepEqual(resolveCardTime(carded, 'Every Thursday from 3-9 pm'),
+      { timeStr: '19:00:00', endTimeStr: null, timeSource: 'card' })
+  })
+
+  it('regression: the card-time parser still refuses "3-9 pm" (no start meridiem)', () => {
+    assert.equal(parseTimeRange('3-9 pm').startTime, null)
   })
 })
 
