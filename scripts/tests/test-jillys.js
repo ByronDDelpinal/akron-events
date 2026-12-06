@@ -586,3 +586,47 @@ describe("Jilly's: planLegacyAdoption", () => {
     assert.deepEqual(planLegacyAdoption({ legacyRows: [row], occurrenceIds }), { rename: [], leave: [row] })
   })
 })
+
+describe("Jilly's: occurrenceTimes keeps the venue's wall clock across DST", () => {
+  // wall-clock-as-UTC seconds for a local date/time
+  const wall = (iso) => Date.parse(iso + 'Z') / 1000
+
+  it('repeating brunch created in October stays 11am-3pm in December', async () => {
+    const { occurrenceTimes } = await import('../scrape-jillys.js')
+    const ev = {
+      event_start_unix: wall('2026-12-13T11:00:00'),
+      event_end_unix:   wall('2026-12-13T15:00:00'),
+      // EventON reuses the series' first-date (EDT) instant: 15:00Z = 10am EST
+      event_start_unix_utc: Date.parse('2026-12-13T15:00:00Z') / 1000,
+    }
+    assert.deepEqual(occurrenceTimes(ev), {
+      startAt: '2026-12-13T16:00:00.000Z',
+      endAt:   '2026-12-13T20:00:00.000Z',
+    })
+  })
+
+  it('repeating series created in winter stays 7pm in April', async () => {
+    const { occurrenceTimes } = await import('../scrape-jillys.js')
+    const ev = {
+      event_start_unix: wall('2027-04-08T19:00:00'),
+      event_end_unix:   wall('2027-04-08T22:00:00'),
+      event_start_unix_utc: Date.parse('2027-04-09T00:00:00Z') / 1000, // 8pm EDT, wrong
+    }
+    assert.deepEqual(occurrenceTimes(ev), {
+      startAt: '2027-04-08T23:00:00.000Z',
+      endAt:   '2027-04-09T02:00:00.000Z',
+    })
+  })
+
+  it('falls back to the UTC field when the wall-clock field is missing', async () => {
+    const { occurrenceTimes } = await import('../scrape-jillys.js')
+    const got = occurrenceTimes({ event_start_unix_utc: Date.parse('2026-12-10T00:00:00Z') / 1000 })
+    assert.equal(got.startAt, '2026-12-10T00:00:00.000Z')
+    assert.equal(got.endAt, null)
+  })
+
+  it('returns a null start when there is no usable timestamp', async () => {
+    const { occurrenceTimes } = await import('../scrape-jillys.js')
+    assert.equal(occurrenceTimes({}).startAt, null)
+  })
+})

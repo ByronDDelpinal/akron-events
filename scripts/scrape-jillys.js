@@ -49,6 +49,7 @@ import {
   ensureVenue,
   ensureOrganization,
   hasStatusOverride,
+  easternWallMsToUtcIso,
 } from './lib/normalize.js'
 import { fetchWithRetry } from './lib/http.js'
 
@@ -149,6 +150,29 @@ export function repeatingPostIds(ajaxEvents = []) {
 export function occurrenceDate(ev) {
   const unix = Number(ev?.event_start_unix ?? ev?.event_start_unix_utc)
   return Number.isFinite(unix) ? new Date(unix * 1000).toISOString().slice(0, 10) : null
+}
+
+/**
+ * UTC start/end for one EventON instance. Pure.
+ *
+ * `event_start_unix` / `event_end_unix` are the venue's wall-clock time written
+ * as if it were UTC, so they are converted through the real America/New_York
+ * offset for THAT date. `event_start_unix_utc` must not be trusted for
+ * repeating posts: EventON gives every repeat the UTC instant of the series'
+ * first date, so a series created in daylight time lands an hour early in
+ * standard time and vice versa (Sunday Brunch showed 10am all winter instead
+ * of 11am; Dr Sketchy's showed 8pm in April instead of 7pm). It is used only
+ * when the wall-clock field is absent.
+ */
+export function occurrenceTimes(ev) {
+  const wallStart = Number(ev?.event_start_unix)
+  const utcStart  = Number(ev?.event_start_unix_utc)
+  const wallEnd   = Number(ev?.event_end_unix)
+  let startAt = null
+  if (Number.isFinite(wallStart) && wallStart > 0) startAt = easternWallMsToUtcIso(wallStart * 1000)
+  else if (Number.isFinite(utcStart) && utcStart > 0) startAt = new Date(utcStart * 1000).toISOString()
+  const endAt = Number.isFinite(wallEnd) && wallEnd > 0 ? easternWallMsToUtcIso(wallEnd * 1000) : null
+  return { startAt, endAt }
 }
 
 /** source_id for one EventON instance: bare post ID, or post ID + date for a repeating post. Pure. */
@@ -368,14 +392,8 @@ async function processEvents(ajaxEvents, restById, venueId, organizerId, { repea
       }
       const restPost = restById.get(postId)
 
-      // Compute UTC timestamps
-      // event_start_unix_utc is already UTC
-      // event_end_unix is local time; tzOffset = start_utc - start_local
-      const tzOffsetSec  = ev.event_start_unix_utc - ev.event_start_unix
-      const startAt      = new Date(ev.event_start_unix_utc * 1000).toISOString()
-      const endAt        = ev.event_end_unix
-        ? new Date((ev.event_end_unix + tzOffsetSec) * 1000).toISOString()
-        : null
+      const { startAt, endAt } = occurrenceTimes(ev)
+      if (!startAt) { skipped++; continue }
 
       // Pull enriched data from REST response (if available)
       let title       = stripHtml(ev.event_title ?? '')

@@ -493,7 +493,7 @@ async function _hasImageDimensionColumns() {
  * 5-7 hours early, so 00:00-01:59 ET on transition days converted with
  * the wrong offset (off by one hour).
  */
-function easternWallMsToUtcIso(asIfUtcMs) {
+export function easternWallMsToUtcIso(asIfUtcMs) {
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/New_York',
     year: 'numeric', month: '2-digit', day: '2-digit',
