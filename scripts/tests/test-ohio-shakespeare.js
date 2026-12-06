@@ -15,7 +15,7 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = 'dummy-key'
 
 import { F1, F2 } from './fixtures/ohio-shakespeare-events.js'
 import { LATE_EDT, LATE_EST } from './fixtures/late-night-clocks.js'
-import { inferYear, parseDateString, parseShowPage } from '../scrape-ohio-shakespeare.js'
+import { inferYear, parseDateString, parseShowPage, venueKeyFor } from '../scrape-ohio-shakespeare.js'
 
 // Frozen clocks for the year-inference lookahead tests below. Built the same
 // way as LATE_EDT/LATE_EST in fixtures/late-night-clocks.js: pick a UTC
@@ -129,5 +129,20 @@ describe('Ohio Shakespeare: inferYear lookahead (clock frozen at 2026-09-10 ET)'
 
   it('a Jan 3, 2027 clock reading "December 30" rolls back to the previous year', () => {
     assert.equal(inferYear(12, 30, JAN3_2027), 2026)
+  })
+})
+
+describe('Ohio Shakespeare: venueKeyFor', () => {
+  const boilerplate = 'Join us this summer at Stan Hywet Hall & Gardens. Tickets on sale now.'
+  it('winter shows stay at Greystone Hall even when the page mentions Stan Hywet', () => {
+    assert.equal(venueKeyFor(boilerplate, '2026-12-17'), 'greystone hall')
+    assert.equal(venueKeyFor(boilerplate, '2027-01-12'), 'greystone hall')
+  })
+  it('summer shows that mention Stan Hywet go to Stan Hywet', () => {
+    assert.equal(venueKeyFor(boilerplate, '2027-07-09'), 'stan hywet')
+  })
+  it('summer shows with no mention default to Greystone Hall', () => {
+    assert.equal(venueKeyFor('An evening of sonnets.', '2027-07-09'), 'greystone hall')
+    assert.equal(venueKeyFor(null, null), 'greystone hall')
   })
 })

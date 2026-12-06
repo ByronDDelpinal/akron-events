@@ -154,10 +154,22 @@ const KNOWN_VENUES = {
   },
 }
 
-async function ensureVenueByKeyword(pageText) {
-  // Detect venue from page content keywords
-  let venueKey = 'greystone hall' // default
-  if (/stan hywet/i.test(pageText)) venueKey = 'stan hywet'
+/**
+ * Which KNOWN_VENUES key a show belongs to. Pure.
+ *
+ * Stan Hywet is the outdoor SUMMER stage only. Every show page carries
+ * site-wide copy that mentions Stan Hywet, so the keyword alone sent winter
+ * shows (Every Christmas Story, the January book club) to the wrong venue.
+ * The keyword now counts only for a June-August start date.
+ */
+function venueKeyFor(pageText, dateStr) {
+  const month = Number(String(dateStr ?? '').split('-')[1])
+  const summer = month >= 6 && month <= 8
+  return summer && /stan hywet/i.test(pageText ?? '') ? 'stan hywet' : 'greystone hall'
+}
+
+async function ensureVenueByKeyword(pageText, dateStr) {
+  const venueKey = venueKeyFor(pageText, dateStr)
 
   if (venueCache.has(venueKey)) return venueCache.get(venueKey)
 
@@ -297,7 +309,7 @@ async function fetchAndProcessShows(_organizerId, now = new Date()) {
         continue
       }
 
-      const venueId  = await ensureVenueByKeyword(parsed.bodyText)
+      const venueId  = await ensureVenueByKeyword(parsed.bodyText, parsed.dateStr)
       const startAt  = easternToIso(parsed.dateStr, parsed.timeStr)
 
       if (!startAt) continue
@@ -390,7 +402,7 @@ async function main() {
 }
 
 // Pure parsers exported for unit tests (no live run on import).
-export { inferYear, parseDateString, parseShowPage }
+export { inferYear, parseDateString, parseShowPage, venueKeyFor }
 
 // Run only when invoked directly (`node scripts/scrape-ohio-shakespeare.js`); importing the module
 // for tests exposes the pure parsers without triggering a live run.
