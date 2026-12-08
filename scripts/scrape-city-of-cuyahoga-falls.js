@@ -329,16 +329,67 @@ export function undisclosedDefaultTime(detail, description) {
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────
 
+const FETCH_TIMEOUT_MS = 30000
+
 async function fetchHtml(url) {
   const res = await fetch(url, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
       'User-Agent': 'Mozilla/5.0 (compatible; AkronPulse-bot/1.0; +https://akronpulse.com)',
       Accept: 'text/html,application/xhtml+xml',
     },
     redirect: 'follow',
   })
-  if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${url}`)
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status} fetching ${url}`)
+    err.status = res.status
+    throw err
+  }
   return res.text()
+}
+
+/**
+ * Whether a fetchHtml failure is worth one retry: network errors and timeouts
+ * (no HTTP status) or HTTP 5xx/429. Other 4xx (404, 403, ...) will not change
+ * on a retry. Pure; reads only `err.status`.
+ */
+export function isRetryableFetchError(err) {
+  const status = err?.status
+  if (typeof status !== 'number') return true
+  return status === 429 || status >= 500
+}
+
+// One retry for the YEAR view only. A failed year view blinds the run to every
+// event day in that year (2026-12-08: a transient 2026 failure turned a ~60-event
+// run into 2), so it is worth one more attempt. Day views are not retried: each
+// covers one date and their failures are already counted in run health.
+const YEAR_VIEW_RETRY_DELAY_MS = 2000
+
+async function fetchYearViewHtml(url) {
+  try {
+    return await fetchHtml(url)
+  } catch (err) {
+    if (!isRetryableFetchError(err)) throw err
+    console.warn(`    ⚠ ${err.message} — retrying once in ${YEAR_VIEW_RETRY_DELAY_MS / 1000}s`)
+    await new Promise(r => setTimeout(r, YEAR_VIEW_RETRY_DELAY_MS))
+    return fetchHtml(url)
+  }
+}
+
+/**
+ * The scraper_runs note for a run that completed but saw only PART of the
+ * calendar, or null for a healthy run. Without it a degraded run logs a plain
+ * 'success' and its low event count is indistinguishable from a quiet month.
+ * Pure; takes the same `health` object main() hands to planRetirement.
+ */
+export function runHealthNote(health = {}) {
+  const { yearViewOk = false, failedYears = [], dayViewFailures = 0, truncated = false } = health
+  if (yearViewOk && !dayViewFailures && !truncated) return null
+  const parts = []
+  if (!yearViewOk) parts.push(`year view(s) failed: ${failedYears.length ? failedYears.join(', ') : 'unknown'}`)
+  if (dayViewFailures) parts.push(`${dayViewFailures} day view(s) failed`)
+  if (truncated) parts.push('day-fetch cap truncated')
+  return `degraded: ${parts.join('; ')}`
 }
 
 // ── Date authority: year view (discovery) → day view (dates) ────────────────
@@ -934,7 +985,7 @@ async function main() {
   // Run health, carried into planRetirement. Anything that makes this run a
   // PARTIAL view of the calendar must show up here, because retiring on a
   // partial view cancels events that are still happening.
-  const health = { yearViewOk: false, dayViewFailures: 0, truncated: false }
+  const health = { yearViewOk: false, failedYears: [], dayViewFailures: 0, truncated: false }
 
   try {
     // 1. Year view(s) → the days that actually have events.
@@ -948,12 +999,13 @@ async function main() {
       const url = yearViewUrl(year)
       console.log(`  → ${url}`)
       try {
-        const html = await fetchHtml(url)
+        const html = await fetchYearViewHtml(url)
         const days = parseYearDays(html)
         for (const d of days) yearDays.add(d)
         console.log(`    ${days.length} event days in ${year}`)
       } catch (err) {
         yearFailures++
+        health.failedYears.push(year)
         console.warn(`    ⚠ ${err.message}`)
       }
       await new Promise(r => setTimeout(r, 400))
@@ -1003,10 +1055,10 @@ async function main() {
 
     if (publicFuture.length === 0) {
       await logUpsertResult(SOURCE_KEY, 0, 0, 0, {
-        status: occurrences.length === 0 ? 'error' : 'ok',
+        status: occurrences.length === 0 ? 'error' : 'success',
         errorMessage: occurrences.length === 0
           ? 'Year/day calendar views parsed 0 occurrences — Drupal markup may have changed (expected /calendar-field_cal_date/year/YYYY day links + /events/ links on the day view).'
-          : undefined,
+          : runHealthNote(health) ?? undefined,
         durationMs:  Date.now() - start,
         eventsFound: occurrences.length,
       })
@@ -1104,8 +1156,9 @@ async function main() {
     const retired = await retireUnresolved({ win, resolvedSourceIds, health })
 
     await logUpsertResult(SOURCE_KEY, inserted, 0, skipped, {
-      eventsFound: occurrences.length,
-      durationMs:  Date.now() - start,
+      eventsFound:  occurrences.length,
+      durationMs:   Date.now() - start,
+      errorMessage: runHealthNote(health) ?? undefined,
     })
     // Its own line on purpose: logUpsertResult prefers its own internally
     // observed tallies, so folding retirements into inserted/updated/skipped

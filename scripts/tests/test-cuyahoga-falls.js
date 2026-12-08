@@ -49,6 +49,8 @@ import {
   yearsForWindow,
   planRetirement,
   planReinstatement,
+  runHealthNote,
+  isRetryableFetchError,
   RETIREMENT_STAMP_BY,
   hasStatusOverride,
   fullRetirementAllowed,
@@ -1171,5 +1173,61 @@ describe('planReinstatement — undo only our own retirement of a re-listed even
   it('tolerates missing/garbage input', () => {
     assert.deepEqual(planReinstatement({}), { reinstate: [], examined: 0 })
     assert.deepEqual(planReinstatement({ rows: [null], resolvedSourceIds: resolved }).reinstate, [])
+  })
+})
+
+describe('runHealthNote — a degraded run says so in scraper_runs (2026-12-08)', () => {
+  const healthy = { yearViewOk: true, dayViewFailures: 0, truncated: false }
+
+  it('returns null for a fully healthy run', () => {
+    assert.equal(runHealthNote(healthy), null)
+  })
+
+  it('names the failed year(s) when a year view failed', () => {
+    const note = runHealthNote({ yearViewOk: false, failedYears: [2026], dayViewFailures: 0, truncated: false })
+    assert.match(note, /^degraded: /)
+    assert.match(note, /2026/)
+    assert.match(note, /year view\(s\) failed: 2026/)
+  })
+
+  it('reports day-view failures', () => {
+    const note = runHealthNote({ ...healthy, dayViewFailures: 3 })
+    assert.match(note, /^degraded: /)
+    assert.match(note, /3 day view\(s\) failed/)
+  })
+
+  it('reports fetch-cap truncation', () => {
+    const note = runHealthNote({ ...healthy, truncated: true })
+    assert.match(note, /^degraded: /)
+    assert.match(note, /day-fetch cap truncated/)
+  })
+
+  it('joins every applicable part with "; "', () => {
+    const note = runHealthNote({ yearViewOk: false, failedYears: [2026, 2027], dayViewFailures: 2, truncated: true })
+    assert.equal(note, 'degraded: year view(s) failed: 2026, 2027; 2 day view(s) failed; day-fetch cap truncated')
+  })
+
+  it('says "unknown" when the year view failed but no years were recorded', () => {
+    assert.match(runHealthNote({ yearViewOk: false, failedYears: [] }), /year view\(s\) failed: unknown/)
+    assert.match(runHealthNote({ yearViewOk: false }), /year view\(s\) failed: unknown/)
+  })
+})
+
+describe('isRetryableFetchError — year-view retry only for transient failures', () => {
+  it('retries network errors and timeouts (no HTTP status)', () => {
+    assert.equal(isRetryableFetchError(new TypeError('fetch failed')), true)
+    assert.equal(isRetryableFetchError(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), true)
+  })
+
+  it('retries HTTP 5xx and 429', () => {
+    for (const status of [500, 502, 503, 504, 429]) {
+      assert.equal(isRetryableFetchError(Object.assign(new Error('x'), { status })), true, String(status))
+    }
+  })
+
+  it('does not retry other 4xx', () => {
+    for (const status of [400, 401, 403, 404, 410]) {
+      assert.equal(isRetryableFetchError(Object.assign(new Error('x'), { status })), false, String(status))
+    }
   })
 })
