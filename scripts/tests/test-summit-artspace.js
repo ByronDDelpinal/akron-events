@@ -33,6 +33,21 @@ import {
   FEATURED_EVENT,
   IMAGE_IN_DESCRIPTION,
   ALL_FIXTURES,
+  GHOST_SPRING_SERIES,
+  GHOST_HOLIDAY_SERIES,
+  EXHIBITION_PLUS_RECEPTION,
+  FESTIVAL_PER_DAY,
+  OVERLAP_CHAIN,
+  WEEKLY_CLASS_SERIES,
+  DUPLICATE_PLUS_WEEKLY,
+  SAME_DAY_OVERLAP,
+  SIX_WEEK_EXHIBITION,
+  PAST_YEAR_TITLE,
+  SEASON_RANGE_TITLE,
+  CURRENT_YEAR_TITLE,
+  NO_YEAR_TITLE,
+  EASTERN_YEAR_BOUNDARY,
+  MISSING_END_DATE,
 } from './fixtures/summit-artspace-events.js'
 
 // ── Import shared utilities (pure functions) ─────────────────────────────────
@@ -445,6 +460,212 @@ describe('Summit Artspace: Batch Processing', () => {
       const row = normalizeEvent(fixture)
       if (!row) continue
       assert.equal(row.age_restriction, 'not_specified', `fixture id=${fixture.id} age_restriction mismatch`)
+    }
+  })
+})
+
+// ════════════════════════════════════════════════════════════════════════════
+// assessOccurrences — exercised against the REAL scraper module
+// ════════════════════════════════════════════════════════════════════════════
+
+describe('assessOccurrences', () => {
+  // Dynamic import AFTER the dummy env vars above are set; the module's entry
+  // guard keeps main() from running and supabase-admin stays lazy.
+  const load = async () => (await import('../scrape-summit-artspace.js')).assessOccurrences
+
+  const one = async (ev) => (await load())([ev])[0]
+
+  it('skips every occurrence of a self-overlapping ghost series (57-day spans, Fri/Sat)', async () => {
+    const plan = (await load())(GHOST_SPRING_SERIES)
+    assert.equal(plan.length, 4)
+    for (const r of plan) assert.deepEqual(r, { action: 'skip', reason: 'recurring-exhibition' })
+  })
+
+  it('skips a same-year (Dec 2026) ghost group', async () => {
+    const plan = (await load())(GHOST_HOLIDAY_SERIES)
+    for (const r of plan) assert.equal(r.action, 'skip')
+  })
+
+  it('does not skip a long exhibition plus a same-title 2h reception the next day (flags both)', async () => {
+    const plan = (await load())(EXHIBITION_PLUS_RECEPTION)
+    for (const r of plan) assert.deepEqual(r, { action: 'flag', reason: 'overlapping-occurrences' })
+  })
+
+  it('does not skip a Fri–Sun festival listed once per day with a shared end (flags all)', async () => {
+    const plan = (await load())(FESTIVAL_PER_DAY)
+    for (const r of plan) assert.deepEqual(r, { action: 'flag', reason: 'overlapping-occurrences' })
+    // Two-day variant: 48h + 24h spans are exactly 1 day apart, still not a ghost.
+    const twoDay = [
+      { ...FESTIVAL_PER_DAY[1], utc_start_date: '2026-08-15 22:00:00', utc_end_date: '2026-08-17 22:00:00' },
+      { ...FESTIVAL_PER_DAY[2], utc_start_date: '2026-08-16 22:00:00', utc_end_date: '2026-08-17 22:00:00' },
+    ]
+    for (const r of (await load())(twoDay)) assert.equal(r.action, 'flag')
+  })
+
+  it('still skips a ghost series when one member has no end date', async () => {
+    const input = GHOST_SPRING_SERIES.map((ev, i) => (i === 2 ? { ...ev, utc_end_date: undefined } : ev))
+    const plan = (await load())(input)
+    for (const r of plan) assert.deepEqual(r, { action: 'skip', reason: 'recurring-exhibition' })
+  })
+
+  it('does not call a pair of equal long spans a ghost when they never overlap', async () => {
+    const far = { ...GHOST_SPRING_SERIES[0], utc_start_date: '2026-09-04 16:00:00', utc_end_date: '2026-10-31 16:00:00' }
+    const plan = (await load())([GHOST_SPRING_SERIES[0], far])
+    assert.deepEqual(plan.map(r => r.reason), ['long-span', 'long-span'])
+  })
+
+  it('flags every member of an overlap chain via the running max end (10–15, 11–12, 12–13)', async () => {
+    const plan = (await load())(OVERLAP_CHAIN)
+    for (const r of plan) assert.deepEqual(r, { action: 'flag', reason: 'overlapping-occurrences' })
+  })
+
+  it('skips the ghost group regardless of input order and keeps unrelated events', async () => {
+    const input = [GHOST_SPRING_SERIES[3], NO_YEAR_TITLE, GHOST_SPRING_SERIES[0], GHOST_SPRING_SERIES[2], GHOST_SPRING_SERIES[1]]
+    const plan = (await load())(input)
+    assert.deepEqual(plan.map(r => r.action), ['skip', 'keep', 'skip', 'skip', 'skip'])
+  })
+
+  it('keeps a genuine weekly same-title 2-hour class', async () => {
+    const plan = (await load())(WEEKLY_CLASS_SERIES)
+    for (const r of plan) assert.deepEqual(r, { action: 'keep', reason: null })
+  })
+
+  it('keeps a true duplicate plus a real occurrence a week later (no ghost)', async () => {
+    const plan = (await load())(DUPLICATE_PLUS_WEEKLY)
+    for (const r of plan) assert.deepEqual(r, { action: 'keep', reason: null })
+  })
+
+  it('flags (not skips) same-day overlapping sessions shorter than 24h', async () => {
+    const plan = (await load())(SAME_DAY_OVERLAP)
+    for (const r of plan) assert.deepEqual(r, { action: 'flag', reason: 'overlapping-occurrences' })
+  })
+
+  it('never groups untitled events', async () => {
+    const untitled = GHOST_SPRING_SERIES.map((ev, i) => ({ ...ev, title: i ? null : '  ' }))
+    const plan = (await load())(untitled)
+    for (const r of plan) assert.deepEqual(r, { action: 'flag', reason: 'long-span' }) // span rule only, no skip
+  })
+
+  it('flags a single 6-week unique exhibition as long-span', async () => {
+    assert.deepEqual(await one(SIX_WEEK_EXHIBITION), { action: 'flag', reason: 'long-span' })
+  })
+
+  it('flags only the long member of a non-overlapping same-title group', async () => {
+    const plan = (await load())([SIX_WEEK_EXHIBITION, { ...SIX_WEEK_EXHIBITION, id: 7399,
+      start_date: '2026-07-01 11:00:00', utc_start_date: '2026-07-01 15:00:00', utc_end_date: '2026-07-01 21:00:00' }])
+    assert.deepEqual(plan.map(r => r.reason), ['long-span', null])
+  })
+
+  it('honours a custom maxSpanDays', async () => {
+    const assess = await load()
+    assert.equal(assess([SIX_WEEK_EXHIBITION], { maxSpanDays: 60 })[0].action, 'keep')
+  })
+
+  it('flags a past year in the title ("2025 Juried Show" in 2026)', async () => {
+    assert.deepEqual(await one(PAST_YEAR_TITLE), { action: 'flag', reason: 'past-year-in-title' })
+  })
+
+  it('ignores season ranges ("2026-27", "2026–2027", "2026/27") in a 2027 occurrence', async () => {
+    assert.equal((await one(SEASON_RANGE_TITLE)).action, 'keep')
+    assert.equal((await one({ ...SEASON_RANGE_TITLE, title: '2026–2027 Season Opener' })).action, 'keep')
+    assert.equal((await one({ ...SEASON_RANGE_TITLE, title: '2026/27 Season Opener' })).action, 'keep')
+  })
+
+  it('ignores spaced season ranges and founding years in a 2026 occurrence', async () => {
+    for (const title of ['2025 - 26 Season Finale', '2025 – 2026 Members Show', '2025 — 2026 Members Show', 'Gallery Since 1998', 'Est. 1985 Anniversary']) {
+      assert.equal((await one({ ...CURRENT_YEAR_TITLE, title })).action, 'keep', title)
+    }
+    assert.equal((await one({ ...CURRENT_YEAR_TITLE, title: '2025 Show - Encore' })).reason, 'past-year-in-title')
+  })
+
+  it('keeps a title whose year matches the start year ("Art 2026" in 2026)', async () => {
+    assert.equal((await one(CURRENT_YEAR_TITLE)).action, 'keep')
+  })
+
+  it('keeps a title with no year', async () => {
+    assert.deepEqual(await one(NO_YEAR_TITLE), { action: 'keep', reason: null })
+  })
+
+  it('uses the Eastern start year, not UTC, at the year boundary', async () => {
+    assert.equal((await one(EASTERN_YEAR_BOUNDARY)).action, 'keep')
+  })
+
+  it('treats a missing utc_end_date as span 0 (keep)', async () => {
+    assert.equal((await one(MISSING_END_DATE)).action, 'keep')
+  })
+
+  it('returns an empty plan for an empty array', async () => {
+    assert.deepEqual((await load())([]), [])
+  })
+})
+
+// ════════════════════════════════════════════════════════════════════════════
+// processEvents wiring — fake supabase client, no network
+// ════════════════════════════════════════════════════════════════════════════
+
+describe('processEvents: occurrence plan wiring', () => {
+  /** Minimal chainable fake: records writes; events upsert returns an id. */
+  function makeFakeClient() {
+    const writes = []
+    const from = (table) => {
+      const st = { table, op: 'select', cols: null, payload: null }
+      const finish = async () => {
+        if (st.op !== 'select') writes.push({ ...st })
+        if (table === 'events' && st.op === 'upsert') return { data: { id: `ev-${st.payload.source_id}` }, error: null }
+        if (table === 'events' && st.cols === 'image_width') return { data: null, error: { message: 'fake: no image columns' } }
+        return { data: null, error: null }
+      }
+      const chain = {
+        select(cols) { st.cols = cols; return chain },
+        insert(p) { st.op = 'insert'; st.payload = p; return chain },
+        upsert(p) { st.op = 'upsert'; st.payload = p; return chain },
+        update(p) { st.op = 'update'; st.payload = p; return chain },
+        delete() { st.op = 'delete'; return chain },
+        maybeSingle: finish,
+        single: finish,
+        then(onFulfilled, onRejected) { return finish().then(onFulfilled, onRejected) },
+      }
+      for (const f of ['eq', 'neq', 'in', 'is', 'ilike', 'gt', 'gte', 'lt', 'lte', 'not', 'or', 'order', 'limit', 'range']) {
+        chain[f] = () => chain
+      }
+      return chain
+    }
+    return { client: { from, rpc: async () => ({ data: null, error: null }) }, writes }
+  }
+
+  // Dates relative to now: upsertEventSafe rejects implausibly old start_at.
+  const day = (n) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10)
+  const ev = (id, title, d0, h0, d1, h1) => ({
+    id, title, start_date: `${day(d0)} 12:00:00`,
+    utc_start_date: `${day(d0)} ${h0}`, utc_end_date: `${day(d1)} ${h1}`,
+    url: `https://www.summitartspace.org/event/e-${id}/`, categories: [], tags: [], description: '<p>Event</p>',
+  })
+
+  it('skips ghost rows before any write and sets needs_review only on flagged rows', async (t) => {
+    const { processEvents } = await import('../scrape-summit-artspace.js')
+    const { __setClientForTests } = await import('../lib/supabase-admin.js')
+    t.mock.method(globalThis, 'fetch', async () => { throw new Error('unit test attempted network access') })
+    for (const level of ['log', 'warn', 'error']) t.mock.method(console, level, () => {})
+
+    const fake = makeFakeClient()
+    __setClientForTests(fake.client)
+    try {
+      const raw = [
+        ev(1, 'Ghost Show', 5, '16:00:00', 62, '16:00:00'),
+        ev(2, 'Ghost Show', 6, '16:00:00', 63, '16:00:00'),
+        ev(3, 'Kids Camp', 10, '14:00:00', 10, '19:00:00'),
+        ev(4, 'Kids Camp', 10, '17:00:00', 10, '20:00:00'),
+        ev(5, 'Gallery Talk', 12, '22:00:00', 12, '23:00:00'),
+      ]
+      const result = await processEvents(raw, 'venue-1', 'org-1')
+      assert.deepEqual(result, { inserted: 3, skipped: 2 })
+
+      const upserts = fake.writes.filter(w => w.table === 'events' && w.op === 'upsert')
+      assert.deepEqual(upserts.map(w => w.payload.source_id), ['3', '4', '5'])
+      assert.deepEqual(upserts.map(w => w.payload.needs_review === true), [true, true, false])
+      for (const w of upserts) assert.equal(w.payload.featured, false)
+    } finally {
+      __setClientForTests(null)
     }
   })
 })

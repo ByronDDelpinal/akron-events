@@ -60,6 +60,125 @@ function parseCategory(categories = []) {
   return 'visual-art'
 }
 
+// ── Occurrence sanity checks ──────────────────────────────────────────────
+
+/** Parse a Tribe UTC timestamp ('YYYY-MM-DD HH:MM:SS') as UTC → epoch ms, or NaN. */
+function parseUtcMs(value) {
+  if (typeof value !== 'string' || !value.trim()) return NaN
+  let iso = value.trim().replace(' ', 'T')
+  if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(iso)) iso += 'Z'
+  return Date.parse(iso)
+}
+
+const normalizeTitle = (title) => String(title ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+
+const DAY_MS = 86_400_000
+
+// Standalone 19xx/20xx year. The look-arounds skip both halves of season
+// ranges ("2026-27", "2025 - 26", "2025 – 2026", "2025 — 2026", "2026/27") and
+// founding years ("since 1998", "est. 1985", "founded in 1975").
+const TITLE_YEAR_RE =
+  /(?<![\d\-–—/]\s*)(?<!\b(?:since|est\.?|founded(?:\s+in)?)\s+)\b((?:19|20)\d{2})\b(?!\s*[-–—/]\s*\d)/gi
+
+/**
+ * Ghost test for one same-title group (members sorted by start, each with a
+ * parseable span). Tribe expands a recurring long exhibition into occurrences
+ * that all share ONE duration, so a ghost series is: every span ≥ 24h, all
+ * spans less than 1 day apart (absorbs a 1h DST shift), and at least one
+ * adjacent pair where the earlier occurrence is still running when the next
+ * starts (gap > 0, span > gap).
+ * A long exhibition plus a short reception, or a festival listed once per day
+ * with a shared end date (3d/2d/1d, or even 2d/1d), fails the equal-span test.
+ */
+function isGhostSeries(spanned) {
+  if (spanned.length < 2) return false
+  const spans = spanned.map(m => m.spanMs)
+  if (Math.min(...spans) < DAY_MS || Math.max(...spans) - Math.min(...spans) >= DAY_MS) return false
+  return spanned.some((m, i) => {
+    const next = spanned[i + 1]
+    if (!next) return false
+    const gapMs = next.startMs - m.startMs
+    return gapMs > 0 && m.spanMs > gapMs
+  })
+}
+
+/**
+ * Decide, per raw Tribe event, whether to keep, skip or flag it — pure, no I/O.
+ * Same-title groups use the normalized title; untitled events are never grouped.
+ *
+ * 1. skip 'recurring-exhibition': the group passes isGhostSeries() over its
+ *    members with a parseable start AND end. The WHOLE group is dropped,
+ *    including members whose end (or start) is missing: they carry the same
+ *    title as a confirmed ghost and would otherwise be ingested as stray
+ *    copies of it. Skip, never flag: a needs_review row stays published.
+ * 2. flag 'overlapping-occurrences': in a non-ghost group, an occurrence that
+ *    starts strictly after an earlier same-title occurrence and before the
+ *    latest end seen so far (running max, so 10–15 / 11–12 / 12–13 flags all
+ *    three). Both it and the occurrence holding that max end are flagged.
+ *    Identical-start duplicates are left alone.
+ * 3. flag 'past-year-in-title': a standalone year in the title earlier than
+ *    the occurrence's Eastern start year (ev.start_date wall date).
+ * 4. flag 'long-span': any non-skipped occurrence spanning > maxSpanDays. A lone
+ *    ghost tail (one occurrence left in the window) cannot be told apart from
+ *    a real long one-off, so it lands here and goes to needs_review.
+ *
+ * A missing/unparseable end yields span 0, so no span rule fires for it.
+ *
+ * @param {object[]} rawEvents Tribe REST events
+ * @param {{ maxSpanDays?: number }} [opts]
+ * @returns {{ action: 'keep'|'skip'|'flag', reason: string|null }[]} aligned with rawEvents
+ */
+export function assessOccurrences(rawEvents, { maxSpanDays = 14 } = {}) {
+  const events = Array.isArray(rawEvents) ? rawEvents : []
+  const info = events.map((ev, index) => {
+    const startMs  = parseUtcMs(ev?.utc_start_date)
+    const endMs    = parseUtcMs(ev?.utc_end_date)
+    const hasSpan  = Number.isFinite(startMs) && Number.isFinite(endMs)
+    const spanMs   = hasSpan ? Math.max(0, endMs - startMs) : 0
+    return { index, key: normalizeTitle(ev?.title), startMs, spanMs, hasSpan }
+  })
+
+  const groups = new Map()
+  for (const item of info) {
+    if (!item.key) continue // untitled: treat as a singleton
+    if (!groups.has(item.key)) groups.set(item.key, [])
+    groups.get(item.key).push(item)
+  }
+
+  const ghostKeys  = new Set()
+  const overlapIdx = new Set()
+  for (const [key, members] of groups) {
+    if (members.length < 2) continue
+    const dated = members.filter(m => Number.isFinite(m.startMs)).sort((a, b) => a.startMs - b.startMs)
+    if (isGhostSeries(dated.filter(m => m.hasSpan))) { ghostKeys.add(key); continue }
+
+    let owner = null // the earlier occurrence with the latest end so far
+    for (const m of dated) {
+      if (owner && m.startMs > owner.startMs && m.startMs < owner.startMs + owner.spanMs) {
+        overlapIdx.add(owner.index).add(m.index)
+      }
+      if (!owner || m.startMs + m.spanMs > owner.startMs + owner.spanMs) owner = m
+    }
+  }
+
+  const maxSpanMs = maxSpanDays * DAY_MS
+  return info.map(({ index, key, spanMs }) => {
+    if (ghostKeys.has(key)) return { action: 'skip', reason: 'recurring-exhibition' }
+    if (overlapIdx.has(index)) return { action: 'flag', reason: 'overlapping-occurrences' }
+
+    const ev = events[index]
+    const startYear = Number(String(ev?.start_date ?? '').slice(0, 4))
+    if (Number.isInteger(startYear) && startYear > 0) {
+      const years = [...String(ev?.title ?? '').matchAll(TITLE_YEAR_RE)].map(m => Number(m[1]))
+      if (years.some(y => y < startYear)) return { action: 'flag', reason: 'past-year-in-title' }
+    }
+
+    if (spanMs > maxSpanMs) return { action: 'flag', reason: 'long-span' }
+
+    return { action: 'keep', reason: null }
+  })
+}
+
 // ── Fetch all pages ───────────────────────────────────────────────────────
 
 async function fetchAllPages() {
@@ -110,11 +229,26 @@ async function fetchAllPages() {
 
 // ── Process events ────────────────────────────────────────────────────────
 
-async function processEvents(rawEvents, venueId, organizerId) {
+export async function processEvents(rawEvents, venueId, organizerId) {
   let inserted = 0
   let skipped  = 0
 
-  for (const ev of rawEvents) {
+  // Assess the whole batch once: ghost-series detection needs every occurrence.
+  const plan = assessOccurrences(rawEvents)
+  const skippedByReason = {}
+  const skippedTitles   = new Set()
+  const flaggedTitles   = new Set()
+  let flagged = 0
+
+  for (const [i, ev] of rawEvents.entries()) {
+    const decision = plan[i]
+    if (decision.action === 'skip') {
+      skipped++
+      skippedByReason[decision.reason] = (skippedByReason[decision.reason] ?? 0) + 1
+      skippedTitles.add(ev.title)
+      continue
+    }
+
     try {
       const { price_min, price_max } = parseCostFromTribe(ev.cost, ev.cost_details)
       const category  = parseCategory(ev.categories)
@@ -183,6 +317,14 @@ async function processEvents(rawEvents, venueId, organizerId) {
         featured:        false,
       }
 
+      // Suspicious occurrence (overlap, stale year in title, very long span):
+      // ingest it but route it to the admin review queue.
+      if (decision.action === 'flag') {
+        row.needs_review = true
+        flagged++
+        flaggedTitles.add(row.title)
+      }
+
       if (!row.start_at) { skipped++; continue }
 
       const enrichedRow = await enrichWithImageDimensions(row)
@@ -201,6 +343,21 @@ async function processEvents(rawEvents, venueId, organizerId) {
       console.warn(`  ⚠ Error processing "${ev.title}":`, err.message)
       skipped++
     }
+  }
+
+  const skippedTotal = Object.values(skippedByReason).reduce((a, b) => a + b, 0)
+  if (skippedTotal || flagged) {
+    const reasons = Object.entries(skippedByReason).map(([r, n]) => `${r}=${n}`).join(', ')
+    const list = (titles) => {
+      if (!titles.size) return ''
+      const all = [...titles]
+      const more = all.length > 10 ? ` (+${all.length - 10} more)` : ''
+      return ` [${all.slice(0, 10).join(' | ')}${more}]`
+    }
+    console.warn(
+      `  ⚠ Occurrence check: skipped ${skippedTotal}${reasons ? ` (${reasons})` : ''}${list(skippedTitles)}`
+      + `; flagged ${flagged} for review${list(flaggedTitles)}`,
+    )
   }
 
   return { inserted, skipped }
