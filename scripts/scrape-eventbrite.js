@@ -619,11 +619,45 @@ function extractFromHtml(html, label = '') {
 // Uses shared ensureVenue/ensureOrganization from normalize.js for consistent
 // name-based deduplication across all scrapers.
 
-async function upsertVenue(ev) {
-  const v = ev.primary_venue ?? ev.venue
+/**
+ * Insert options for the venue of an Eventbrite event.
+ *
+ * Events whose locality is 'unknown' (flagged `_geoUnknown` by isAkronEvent —
+ * see classifyEventLocality) go to the review queue, not the public calendar.
+ * Their venue must not enter the public /venues directory before a human has
+ * reviewed it, so it is minted with `listed: false`.
+ *
+ * Only affects venue INSERTS: ensureVenue never changes `listed` on an existing
+ * row. Because rows are reused by name, whichever event mints a NEW venue first
+ * decides its visibility:
+ *  (a) minted listed by an 'in' event → later unknown-locality events reuse the
+ *      listed row (it is already public; nothing new leaks).
+ *  (b) minted unlisted by an unknown event → every later 'in' event (same run
+ *      via the per-run cache, later runs via exact-name lookup, other scrapers)
+ *      reuses the hidden row and nothing re-lists it, so an approved in-county
+ *      venue stays out of /venues until an admin runs
+ *      `update venues set listed = true where id = '<id>'`.
+ *      Follow-up: re-list on publish, or an admin toggle.
+ *
+ * @param {{ _geoUnknown?: boolean } | null | undefined} ev
+ * @returns {{ listed?: false }}
+ */
+export function venueOptsFor(ev) {
+  return ev?._geoUnknown === true ? { listed: false } : {}
+}
+
+/**
+ * Pure mapping of an Eventbrite event to ensureVenue's arguments, so the
+ * wiring (including the insert options) is unit-testable without a database.
+ *
+ * @param {object | null | undefined} ev
+ * @returns {[string, object, { listed?: false }] | null} null when no venue name
+ */
+export function venueArgsFor(ev) {
+  const v = ev?.primary_venue ?? ev?.venue
   if (!v?.name) return null
   const addr = v.address ?? v.location ?? {}
-  return ensureVenue(v.name, {
+  return [v.name, {
     address:      addr.address_1 ?? addr.localized_address_display ?? null,
     // No silent 'Akron' default — a fabricated city would let a venue dodge
     // the Summit County gate and corrupts the venue directory.
@@ -633,7 +667,13 @@ async function upsertVenue(ev) {
     lat:          v.latitude  ? parseFloat(v.latitude)  : null,
     lng:          v.longitude ? parseFloat(v.longitude) : null,
     parking_type: 'unknown',
-  })
+  }, venueOptsFor(ev)]
+}
+
+async function upsertVenue(ev) {
+  const args = venueArgsFor(ev)
+  if (!args) return null
+  return ensureVenue(...args)
 }
 
 async function upsertOrganizer(ev) {

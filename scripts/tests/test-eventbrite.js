@@ -811,3 +811,59 @@ describe('Eventbrite: Venue gate — admin-linked venue', () => {
     assert.equal(await eventHasLinkedVenue('eventbrite', '1', stubClient(new Error('network'))), false)
   })
 })
+
+// ════════════════════════════════════════════════════════════════════════════
+// REVIEW-QUEUE VENUES — unknown-locality events must not mint public venues.
+// ════════════════════════════════════════════════════════════════════════════
+
+const { venueOptsFor, venueArgsFor } = await import('../scrape-eventbrite.js')
+
+describe('Eventbrite: review-queue venues are unlisted', () => {
+  it('_geoUnknown === true → { listed: false }', () => {
+    assert.deepEqual(venueOptsFor({ _geoUnknown: true }), { listed: false })
+  })
+
+  it('in-county / unflagged events → {} (ensureVenue default: listed)', () => {
+    assert.deepEqual(venueOptsFor({}), {})
+    assert.deepEqual(venueOptsFor({ _geoUnknown: false }), {})
+    assert.deepEqual(venueOptsFor(null), {})
+  })
+
+  it('only a strict boolean true unlists (string "true" → {})', () => {
+    assert.deepEqual(venueOptsFor({ _geoUnknown: 'true' }), {})
+  })
+})
+
+describe('Eventbrite: venueArgsFor — ensureVenue wiring', () => {
+  const venue = {
+    name: 'Riverside Hall',
+    latitude: '41.08', longitude: '-81.51',
+    address: { address_1: '1 Main St', city: 'Akron', region: 'OH', postal_code: '44308' },
+  }
+  const details = {
+    address: '1 Main St', city: 'Akron', state: 'OH', zip: '44308',
+    lat: 41.08, lng: -81.51, parking_type: 'unknown',
+  }
+
+  it('_geoUnknown event → [name, details, { listed: false }]', () => {
+    assert.deepEqual(venueArgsFor({ _geoUnknown: true, primary_venue: venue }),
+      ['Riverside Hall', details, { listed: false }])
+  })
+
+  it("'in' event → third arg {} (ensureVenue default: listed)", () => {
+    assert.deepEqual(venueArgsFor({ venue }), ['Riverside Hall', details, {}])
+  })
+
+  it('details mapping: fallbacks and no fabricated city', () => {
+    const [, d] = venueArgsFor({ venue: { name: 'X', location: { localized_address_display: '2 Elm' } } })
+    assert.deepEqual(d, {
+      address: '2 Elm', city: null, state: 'OH', zip: null, lat: null, lng: null, parking_type: 'unknown',
+    })
+  })
+
+  it('no venue name → null (upsertVenue returns null without calling ensureVenue)', () => {
+    assert.equal(venueArgsFor({ venue: {} }), null)
+    assert.equal(venueArgsFor({}), null)
+    assert.equal(venueArgsFor(null), null)
+  })
+})

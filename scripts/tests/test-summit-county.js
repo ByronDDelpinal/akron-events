@@ -188,3 +188,24 @@ describe('classifySummitLocation — ZIP fallback (unknown → out only)', () =>
     assert.equal(classifySummitLocation({ lat: 41.0814, lng: -81.5190, zip: '95113' }), 'in')
   })
 })
+
+describe('classifySummitLocation — 2026-12 Eventbrite leak regressions (no coords)', () => {
+  it("leaked non-Summit city/ZIP pairs → 'out'", () => {
+    for (const [city, zip] of [
+      ['Norwalk', '44857'], ['Steubenville', '43952'], ['Vermilion', '44089'],
+      ['Ashland', '44805'], ['Berlin Heights', '44814'], ['Vienna Center', '44473'],
+    ]) {
+      assert.equal(classifySummitLocation({ city, zip }), 'out', `${city} ${zip}`)
+    }
+  })
+
+  it("residual unrecognized places stay 'unknown' (review queue; venue minted unlisted)", () => {
+    assert.equal(classifySummitLocation({ city: 'Sterling', zip: '44276' }), 'unknown')
+    assert.equal(classifySummitLocation({ city: 'Uhrichsville', zip: '44683' }), 'unknown')
+  })
+
+  it("Summit places with Summit ZIPs → 'in'", () => {
+    assert.equal(classifySummitLocation({ city: 'Fairlawn', zip: '44333' }), 'in')
+    assert.equal(classifySummitLocation({ city: 'Peninsula', zip: '44264' }), 'in')
+  })
+})
