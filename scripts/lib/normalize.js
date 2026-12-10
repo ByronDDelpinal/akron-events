@@ -1163,6 +1163,49 @@ export function isProseContactVenueName(name) {
   return false
 }
 
+// Closed noun list for the marketing-copy shapes below. Singular forms for
+// "<noun> of the week"; MARKETING_NOUN_PLURAL also accepts the plural
+// ("breweries", "patios") for "best <noun>s in X".
+const MARKETING_NOUN = '(?:bar|restaurant|brewery|pub|spot|place|venue|patio)'
+const MARKETING_NOUN_PLURAL = '(?:bars?|restaurants?|brewer(?:y|ies)|pubs?|spots?|places?|venues?|patios?)'
+const MULTI_VENUE = '(?:various|multiple|several|rotating) (?:venues|locations|bars|restaurants)'
+const MARKETING_COPY_SHAPES = [
+  // "Best Bars in Akron", "Top 10 Restaurants in Summit County"
+  new RegExp(`^(?:the )?(?:best|top)(?: \\d+)? ${MARKETING_NOUN_PLURAL} in .+$`),
+  // "Restaurant of the Week", "Bar of the Month"
+  new RegExp(`^(?:the )?${MARKETING_NOUN} of the (?:day|week|month|year|season)$`),
+  // "A Living Room in Akron OH", "A private residence", "A Secret Location in …"
+  /^an? (?:living room|private (?:home|residence|location|venue)|secret (?:location|venue)|local (?:bar|restaurant|brewery))(?: in .+)?$/,
+  // "Various Venues"
+  new RegExp(`^${MULTI_VENUE}$`),
+  // "Akron (Various Venues)" — one "<City> (…)" wrapper
+  new RegExp(`^[a-z][a-z .'-]* \\(${MULTI_VENUE}\\)$`),
+]
+
+/**
+ * True when a would-be venue NAME is really marketing copy or a placeholder
+ * phrase rather than a place — listicle headings ("Best Bars in Akron"),
+ * awards ("Restaurant of the Week"), undisclosed locations ("A Living Room in
+ * Akron OH", "A private residence") or multi-venue markers ("Akron (Various
+ * Venues)"). Only the WHOLE name is tested against a small set of anchored
+ * shapes over a closed noun list, so real names that merely share words
+ * ("The Living Room Bar", "Best Western Akron", "Top of the Town") pass.
+ *
+ * Deliberately SEPARATE from isJunkVenueName (closed exact-token families)
+ * and from isProseContactVenueName (contact strings). NOT mirrored into the
+ * DB-side partner_venue_name_blocked list — no migration; this is a
+ * scraper-side ensureVenue gate only.
+ * Pure + exported for tests.
+ * @param {unknown} name
+ * @returns {boolean}
+ */
+export function isMarketingCopyVenueName(name) {
+  if (!name || typeof name !== 'string') return false
+  const key = decodeEntities(name).toLowerCase().replace(/\s+/g, ' ').trim()
+  if (!key) return false
+  return MARKETING_COPY_SHAPES.some((re) => re.test(key))
+}
+
 // normalizedAddress → venueId, built once per process from the venues table.
 let _venueAddressIndex = null
 
@@ -1621,6 +1664,19 @@ export async function ensureVenue(name, details = {}, opts = {}) {
     console.warn(
       `  ⚠ Refusing to use prose contact string as venue name "${trimmed}". ` +
       `Event left venue-less; pass opts.allowProseName to override.`,
+    )
+    _venueNameCache.set(venueNameKey(trimmed), null)
+    return null
+  }
+
+  // Guard: marketing copy / placeholder phrases ("Best Bars in Akron",
+  // "Restaurant of the Week", "A Living Room in Akron OH") are never a real
+  // venue's name. Like the prose guard this runs BEFORE the cache and
+  // exact-name lookups, so an already-minted junk row is never reused.
+  if (!opts.allowGenericName && isMarketingCopyVenueName(trimmed)) {
+    console.warn(
+      `  ⚠ Refusing marketing-copy venue name "${trimmed}". ` +
+      `Event left venue-less; pass opts.allowGenericName to override.`,
     )
     _venueNameCache.set(venueNameKey(trimmed), null)
     return null

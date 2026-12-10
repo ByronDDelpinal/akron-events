@@ -36,6 +36,7 @@ const {
   venueNameKey,
   isJunkVenueName,
   isProseContactVenueName,
+  isMarketingCopyVenueName,
   looksLikeStreetAddress,
   ensureVenue,
   cleanVenueDisplayName,
@@ -1478,6 +1479,56 @@ describe('isProseContactVenueName', () => {
   })
 })
 
+describe('isMarketingCopyVenueName', () => {
+  const REJECT = [
+    'Best Bars in Akron',
+    'Top 10 Restaurants in Summit County',
+    'The Best Breweries in Ohio',
+    'Restaurant of the Week',
+    'Restaurant of the Month',
+    'Bar of the Month',
+    'A Living Room in Akron OH',
+    'A private residence',
+    'A Secret Location in Cuyahoga Falls',
+    'Various Venues',
+    'Akron (Various Venues)',
+    'Best Bars in Akron &amp; Cuyahoga Falls', // HTML entity
+    '  Restaurant   of  the\tWeek  ',           // extra whitespace
+    'Best&#32;Patios in Akron',                 // numeric entity as separator
+  ]
+  const ACCEPT = [
+    'The Living Room Bar',
+    'Living Room Lounge',
+    'Restaurant Row Bistro',
+    'Best Western Akron',
+    'The Best Bar',
+    'Top of the Town',
+    'Bar 145',
+    'A Taste of Akron',
+    'Restaurant of Akron',
+    'Brewery of the Woods',
+    'Venue of the Arts',
+    'Akron Civic Theatre',
+    'Various Artists Gallery',
+  ]
+  for (const name of REJECT) {
+    it(`rejects ${JSON.stringify(name)}`, () => {
+      assert.equal(isMarketingCopyVenueName(name), true)
+    })
+  }
+  for (const name of ACCEPT) {
+    it(`accepts ${JSON.stringify(name)}`, () => {
+      assert.equal(isMarketingCopyVenueName(name), false)
+    })
+  }
+  it('empty / non-string input → false', () => {
+    assert.equal(isMarketingCopyVenueName(''), false)
+    assert.equal(isMarketingCopyVenueName(null), false)
+    assert.equal(isMarketingCopyVenueName(undefined), false)
+    assert.equal(isMarketingCopyVenueName(42), false)
+  })
+})
+
 // Venues mock for ensureVenue: name lookup resolves via .limit(1), insert via
 // .insert().select('id').single(). Extended (venue-alias-hop work) to serve:
 //   • allVenues  — [{ id, name, address?, neighborhood_slug? }] backing the
@@ -1621,6 +1672,36 @@ describe('ensureVenue — junk-name mint gate', () => {
       const id = await ensureVenue('For venue details reach us at: info@kogniora.com')
       assert.equal(id, null)
       assert.equal(calls.insert, 0)
+    } finally {
+      __setClientForTests(null)
+    }
+  })
+
+  it('refuses a marketing-copy venue name before ANY lookup: null, no select, no insert', async () => {
+    // An existing junk row with this exact name must NOT be reused.
+    const { client, calls } = makeVenuesMock({
+      existingRows: [{ id: 'v-junk', neighborhood_slug: null, address: '1 Main St', lat: 41.08, lng: -81.51 }],
+    })
+    let fromCalls = 0
+    __setClientForTests({ from: (t) => { fromCalls++; return client.from(t) } })
+    try {
+      assert.equal(await ensureVenue('Bar of the Month'), null)
+      assert.equal(await ensureVenue('A Living Room in Akron OH'), null)
+      assert.equal(fromCalls, 0)
+      assert.equal(calls.insert, 0)
+    } finally {
+      __setClientForTests(null)
+    }
+  })
+
+  it('opts.allowGenericName bypasses the marketing-copy guard and mints', async () => {
+    const { client, calls } = makeVenuesMock({ existingRows: [], insertedId: 'v-roty' })
+    __setClientForTests(client)
+    try {
+      const id = await ensureVenue('Restaurant of the Year', {}, { allowGenericName: true })
+      assert.equal(id, 'v-roty')
+      assert.equal(calls.insert, 1)
+      assert.equal(calls.insertRow.name, 'Restaurant of the Year')
     } finally {
       __setClientForTests(null)
     }
