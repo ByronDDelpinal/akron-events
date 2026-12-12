@@ -14,7 +14,8 @@ process.env.VITE_SUPABASE_URL = process.env.VITE_SUPABASE_URL || 'https://dummy.
 process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'dummy-key'
 
 const { parseIcs, DATE_ONLY_TIME_NOTE } = await import('../lib/ics.js')
-const { parseZipsGame, parseVenueName, stripResultMarker } = await import('../scrape-akron-zips.js')
+const { parseZipsGame, parseVenueName, stripResultMarker, ZIPS_VENUES, zipsVenueDetails } =
+  await import('../scrape-akron-zips.js')
 
 // A representative slice of the real gozips composite .ics feed: a home football
 // game, an away game, a home all-day volleyball game, a BYE week, a past
@@ -171,5 +172,37 @@ END:VCALENDAR`
     // Noon EST is UTC-5 → 17:00 UTC. A naive local `Date` would drift here.
     assert.equal(g.startAt, '2027-01-16T17:00:00.000Z')
     assert.equal(g.timeSynthesized, true)
+  })
+})
+
+describe('Zips: venue details', () => {
+  it('returns city/state + exact coords + zip for Lee R. Jackson Field', () => {
+    assert.deepEqual(zipsVenueDetails('Lee R. Jackson Field'), {
+      city: 'Akron', state: 'OH', zip: '44304', lat: 41.0744192, lng: -81.5103137,
+    })
+  })
+  it('returns city/state + exact coords for Skeeles Field', () => {
+    assert.deepEqual(zipsVenueDetails('Skeeles Field'), {
+      city: 'Akron', state: 'OH', lat: 41.073635, lng: -81.511374,
+    })
+  })
+  it('returns only city/state for an unknown venue', () => {
+    assert.deepEqual(zipsVenueDetails('James A. Rhodes Arena'), { city: 'Akron', state: 'OH' })
+  })
+  it('guards ZIPS_VENUES: no address, coords in Summit County, clean keys', () => {
+    for (const [name, v] of Object.entries(ZIPS_VENUES)) {
+      // An address would let ensureVenue's address fallback merge the field
+      // into FirstEnergy Stadium / Stile Field House (289 S Union St).
+      assert.ok(!('address' in v), `${name} must not carry an address`)
+      assert.ok(v.lat >= 40.9 && v.lat <= 41.35, `${name} lat ${v.lat} outside Summit County`)
+      assert.ok(v.lng >= -81.75 && v.lng <= -81.35, `${name} lng ${v.lng} outside Summit County`)
+      assert.ok(!name.includes('<') && !name.includes(','), `${name} must be a bare venue name`)
+    }
+  })
+  it('keys are fixed points of parseVenueName (match what the scraper looks up)', () => {
+    for (const name of Object.keys(ZIPS_VENUES)) {
+      assert.equal(parseVenueName(name), name)
+      assert.equal(parseVenueName(`Akron, Ohio, ${name}`), name)
+    }
   })
 })

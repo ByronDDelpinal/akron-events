@@ -148,6 +148,31 @@ export function parseZipsGame(ev, now = new Date()) {
 
 // ── Venue / Organizer ────────────────────────────────────────────────────────
 
+/**
+ * Known Zips venues that the geocoder cannot place on its own, keyed by the
+ * exact name parseVenueName() returns. Values are passed to ensureVenue(), which
+ * uses them when it creates a venue row AND, on its exact-name match path,
+ * writes zip/lat/lng onto an EXISTING row — so an already-present address-less
+ * row (e.g. Lee R. Jackson Field) fills in on the next scrape.
+ *
+ * Deliberately NO `address` key: 289 S Union St is the street address of
+ * FirstEnergy Stadium / Stile Field House, and ensureVenue() falls back to
+ * matching on address — giving these fields that address would merge them
+ * into the stadium's venue row.
+ */
+export const ZIPS_VENUES = {
+  // Source: OpenStreetMap way 549925868 ("Lee R. Jackson Softball Field,
+  // South Union Street, 44304"); gozips.com/facilities/lee-r-jackson-field/6.
+  'Lee R. Jackson Field': { zip: '44304', lat: 41.0744192, lng: -81.5103137 },
+  // Source: Wikipedia "Skeeles Field" (cites GoZips).
+  'Skeeles Field': { lat: 41.073635, lng: -81.511374 },
+}
+
+/** ensureVenue() details for a parsed Zips venue name (pure; exported for tests). */
+export function zipsVenueDetails(name) {
+  return { city: 'Akron', state: 'OH', ...(ZIPS_VENUES[name] ?? {}) }
+}
+
 async function ensureZipsOrganizer() {
   return ensureOrganization('University of Akron Athletics', {
     website:     'https://gozips.com',
@@ -165,7 +190,7 @@ async function processGames(games, organizerId) {
     try {
       let venueId = venueCache.get(g.venueName)
       if (venueId === undefined) {
-        venueId = await ensureVenue(g.venueName, { city: 'Akron', state: 'OH' })
+        venueId = await ensureVenue(g.venueName, zipsVenueDetails(g.venueName))
         venueCache.set(g.venueName, venueId)
         if (organizerId && venueId) await linkOrganizationVenue(organizerId, venueId)
       }
