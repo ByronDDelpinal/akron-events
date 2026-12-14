@@ -286,6 +286,45 @@ describe('Akron Life — isOutOfAreaTitle (7 17 Credit Union name collision)', a
   })
 })
 
+describe('Akron Life — isAkronZipsHomeGameTitle (dedicated Zips scraper owns home games)', async () => {
+  const { isAkronZipsHomeGameTitle } = await import('../scrape-akron-life.js')
+
+  it('drops both Evvnt/AXS home-game shapes (away-first "at Akron Zips <Sport>", home-first "Akron Zips <Sport> vs.")', () => {
+    assert.equal(isAkronZipsHomeGameTitle('Bowling Green Falcons at Akron Zips Mens Basketball'), true)
+    assert.equal(isAkronZipsHomeGameTitle('Duquesne Dukes at Akron Zips Womens Basketball'), true)
+    assert.equal(isAkronZipsHomeGameTitle('Michigan Wolverines at Akron Zips Mens Soccer'), true)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Womens Basketball vs. Cleveland State Vikings Womens Basketball'), true)
+    assert.equal(isAkronZipsHomeGameTitle("Akron Zips Men's Basketball vs Bowling Green - Future Zips Day"), true)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Womens Basketball vs. Duquesne Dukes Womens Basketball'), true)
+  })
+
+  it('keeps non-game Zips events, away games and unrelated titles', () => {
+    assert.equal(isAkronZipsHomeGameTitle('Tailgate at Akron Zips Stadium'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Watch Party at Akron Zips Club'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Lunch at Akron Zips Club'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Alumni Tailgate'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips at Kent State Basketball'), false)
+    assert.equal(isAkronZipsHomeGameTitle('NCAA Mens Soccer Tournament Second Round (TBD at Akron)'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Zips Night at the RubberDucks'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Concert at Akron Civic'), false)
+    assert.equal(isAkronZipsHomeGameTitle(null), false)
+  })
+
+  it('keeps watch parties, tailgates, 5Ks, neutral-site games and other whole-title mismatches', () => {
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Football vs. Toledo Watch Party at Lock 3'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Basketball vs. Kent State (Watch Party)'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Mens Basketball vs. Kent State Viewing Party'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Watch Party at Akron Zips Football Game'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Tailgate at Akron Zips Football'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Pregame Tailgate at Akron Zips Football vs. Toledo'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Celebrate at Akron Zips Basketball Hall of Fame'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Football vs. Cancer 5K'), false)
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Football vs. Kent State at Cleveland Browns Stadium'), false)
+    // The guard runs on the full title, so a promo suffix cannot smuggle one in.
+    assert.equal(isAkronZipsHomeGameTitle('Akron Zips Football vs. Toledo - Watch Party'), false)
+  })
+})
+
 // ── isBackfilledFromDirectScraper ─────────────────────────────────────────
 
 describe('Akron Life — isBackfilledFromDirectScraper', () => {

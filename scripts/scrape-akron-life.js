@@ -164,6 +164,38 @@ function isDedicatedlyScraped(title) {
   return DEDICATED_SCRAPER_KEYWORDS.some(kw => lower.includes(kw))
 }
 
+// Evvnt/AXS list Zips HOME games in two shapes, both owned by the dedicated
+// scrape-akron-zips.js. Each pattern must match the WHOLE title (an optional
+// " - promo" / " | promo" suffix aside), not a substring:
+//   away-first  "Bowling Green Falcons at Akron Zips Mens Basketball"
+//   home-first  "Akron Zips Womens Basketball vs. Cleveland State Vikings …"
+// Watch parties, tailgates, 5Ks, banquets etc. are kept by ZIPS_KEEP_RE,
+// which runs on the full title (promo suffix included) before either shape.
+// Trade-off (same as RubberDucks): if akron_zips fails a night, these games
+// are not backfilled from akron_life.
+const ZIPS_SPORT = '(?:basketball|football|soccer|volleyball|baseball|softball|tennis|golf|swimming|track|wrestling|lacrosse|hockey)'
+const ZIPS_GENDER = "(?:(?:wo)?men['’]?s\\s+)?"
+// Team names: letters, periods, apostrophes, & and spaces only — no digits,
+// colons or parentheses.
+const ZIPS_OPPONENT = "[a-z.'’&]+(?:\\s+[a-z.'’&]+)*"
+const ZIPS_PROMO = '\\s*(?:\\s[-–—|]\\s.*)?$'
+const ZIPS_AWAY_FIRST_RE = new RegExp(
+  `^\\s*${ZIPS_OPPONENT}\\s+at\\s+akron\\s+zips\\s+${ZIPS_GENDER}${ZIPS_SPORT}${ZIPS_PROMO}`, 'i')
+const ZIPS_HOME_FIRST_RE = new RegExp(
+  `^\\s*akron\\s+zips\\s+${ZIPS_GENDER}${ZIPS_SPORT}\\s+(?:vs\\.?|v\\.)\\s+(${ZIPS_OPPONENT})` +
+  `(?:\\s+${ZIPS_GENDER}${ZIPS_SPORT})?${ZIPS_PROMO}`, 'i')
+const ZIPS_KEEP_RE = /\b(?:watch|viewing)\s+party|tailgat|pre-?game|post-?game|\d+\s*k\b|\brun\b|\bwalk\b|\bcamp\b|clinic|hall\s+of\s+fame|banquet|gala|luncheon|dinner|fundraiser|alumni|reunion|celebrat/i
+
+export function isAkronZipsHomeGameTitle(title) {
+  const t = String(title ?? '')
+  if (ZIPS_KEEP_RE.test(t)) return false
+  if (ZIPS_AWAY_FIRST_RE.test(t)) return true
+  const home = ZIPS_HOME_FIRST_RE.exec(t)
+  // "Akron Zips Football vs. Kent State at Cleveland Browns Stadium" is a
+  // neutral-site game, not a home game.
+  return Boolean(home) && !/\sat\s/i.test(` ${home[1]} `)
+}
+
 // ── Title-level drop guards ────────────────────────────────────────────────
 //
 // Parking-pass inventory: Evvnt carries venue parking as separate "events"
@@ -667,6 +699,11 @@ async function main() {
       if (isDedicatedlyScraped(e.title)) {
         droppedDupSource++
         dupSourceByScraper['(title-keyword)'] = (dupSourceByScraper['(title-keyword)'] || 0) + 1
+        continue
+      }
+      if (isAkronZipsHomeGameTitle(e.title)) {
+        droppedDupSource++
+        dupSourceByScraper['akron_zips'] = (dupSourceByScraper['akron_zips'] || 0) + 1
         continue
       }
       toProcess.push(e)
