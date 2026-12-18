@@ -10,6 +10,7 @@ import { EVENTS, type EventName, type EventParams } from './analyticsEvents'
 import { THEME_STORAGE_KEY, DEFAULT_THEME, isValidTheme } from './themes'
 import { getMyHubSlug } from './myHub'
 import { redactPath } from './planPathRedaction'
+import { isAutomatedBrowser } from './automatedBrowser'
 
 // Re-exported so existing/future call sites that only need the pure
 // redaction function (e.g. its own unit test) don't have to know it now
@@ -37,9 +38,10 @@ const NO_NEIGHBORHOOD = '(none)'
 // surface to decide whether user-preference dimensions apply at all.
 let currentSurface: Surface = 'site'
 
-// True when this document is an in-house embed PREVIEW (the embed builder's
-// live-preview iframe, which loads /embed on our own origin). Such a document
-// is not real partner traffic and is silenced entirely — see initAnalytics.
+// True when this document must send nothing to GA4 at all: either an in-house
+// embed PREVIEW (the embed builder's live-preview iframe, which loads /embed
+// on our own origin and is not real partner traffic), or an automated browser
+// (see automatedBrowser.ts). Silenced entirely — see initAnalytics.
 let suppressed = false
 
 /**
@@ -119,6 +121,16 @@ function readInitialTheme(): string {
  */
 export function initAnalytics(): void {
   if (!enabled || !MEASUREMENT_ID) return
+  // Automated browsers run our JavaScript, so without this GA4 counts every
+  // headless crawler as a visitor (three waves by 2026-12, each read as record
+  // traffic). Checked before anything else so no gtag script is ever requested
+  // for them. A throwing or absent navigator counts as human.
+  try {
+    if (typeof navigator !== 'undefined' && isAutomatedBrowser(navigator)) {
+      suppressed = true
+      return
+    }
+  } catch { /* unreadable navigator — treat as a real reader */ }
   const surface = detectSurface()
   currentSurface = surface
   // A real partner embed loads `/embed` in an iframe on the PARTNER's origin.
@@ -226,7 +238,7 @@ export function initAnalytics(): void {
  * No-op on the embed surface — see initAnalytics.
  */
 export function setThemeContext(theme: string): void {
-  if (!enabled || currentSurface !== 'site') return
+  if (!enabled || suppressed || currentSurface !== 'site') return
   ReactGA.set({ theme })
 }
 
@@ -235,7 +247,7 @@ export function setThemeContext(theme: string): void {
  * Pass null when the user clears their hub. No-op on the embed surface.
  */
 export function setNeighborhoodContext(slug: string | null): void {
-  if (!enabled || currentSurface !== 'site') return
+  if (!enabled || suppressed || currentSurface !== 'site') return
   ReactGA.set({ neighborhood: slug ?? NO_NEIGHBORHOOD })
 }
 

@@ -105,15 +105,49 @@ export const NOT_GENERIC_AGENT_FILTER = {
 }
 
 /**
+ * GA4 dimension filter dropping desktop Chrome emulating a 375x812 phone.
+ *
+ * 2026-12-09 a crawler began walking /events/* through a rotating proxy pool:
+ * Germany, the UK, France, India, the Netherlands and Japan, plus US exits in
+ * Chicago and Santa Clara. The US-only filter removes the foreign two thirds;
+ * the US exits (about 30 sessions a day against about 50 real ones) were
+ * baked into site_metrics_daily and read as a traffic rebound in the weekly
+ * review. Every session reports Chrome at exactly 375x812, split evenly
+ * between "Android" and "iOS", direct, one page, a new user each time.
+ *
+ * 375x812 is the iPhone X viewport and the default phone preset of headless
+ * Chrome's device emulation. No Android phone reports it, and real Chrome on
+ * an iPhone at that size was 24 US sessions in the four months before the
+ * crawler appeared (2026-08-01 to 12-08, of about 13,400), so the exclusion
+ * costs under 0.2% of real traffic. Safari at 375x812 is untouched.
+ */
+export const NOT_EMULATED_PHONE_FILTER = {
+  notExpression: {
+    andGroup: {
+      expressions: [
+        { filter: { fieldName: 'browser', stringFilter: { matchType: 'EXACT', value: 'Chrome' } } },
+        { filter: { fieldName: 'screenResolution', stringFilter: { matchType: 'EXACT', value: '375x812' } } },
+      ],
+    },
+  },
+}
+
+/**
+ * Every non-human exclusion a stored GA4 number goes through, in the order
+ * they were added. A new bot fingerprint is one more entry here, and every
+ * report picks it up through realTrafficOnly().
+ */
+export const NOT_BOT_FILTERS = [NOT_GENERIC_AGENT_FILTER, NOT_EMULATED_PHONE_FILTER]
+
+/**
  * The scope every stored or reported GA4 number goes through: US traffic
- * (usOnly) minus unidentified agents. Composes exactly like usOnly: an
- * existing dimensionFilter is kept and AND-ed, and the input is never mutated.
+ * (usOnly) minus the known non-human fingerprints (NOT_BOT_FILTERS). Composes
+ * exactly like usOnly: an existing dimensionFilter is kept and AND-ed, and the
+ * input is never mutated.
  */
 export function realTrafficOnly(body) {
-  const dimensionFilter = body.dimensionFilter
-    ? { andGroup: { expressions: [NOT_GENERIC_AGENT_FILTER, body.dimensionFilter] } }
-    : NOT_GENERIC_AGENT_FILTER
-  return usOnly({ ...body, dimensionFilter })
+  const expressions = body.dimensionFilter ? [...NOT_BOT_FILTERS, body.dimensionFilter] : [...NOT_BOT_FILTERS]
+  return usOnly({ ...body, dimensionFilter: { andGroup: { expressions } } })
 }
 
 /** Base64url encoding per RFC 7515 (JWT segments). */
